@@ -82,6 +82,21 @@ CREATE TABLE IF NOT EXISTS bank_transactions (
     UNIQUE (company_ruc, banco, numero_operacion, fecha_operacion, monto)
 );
 
+CREATE TABLE IF NOT EXISTS pos_sales (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_ruc TEXT NOT NULL,
+    fecha_venta TEXT NOT NULL,
+    canal TEXT NOT NULL CHECK (canal IN ('YAPE', 'PLIN', 'IZIPAY', 'NIUBIZ')),
+    comprobante_ref TEXT NOT NULL,
+    monto_bruto REAL NOT NULL,
+    estado_conciliacion TEXT NOT NULL DEFAULT 'PENDIENTE',
+    bank_transaction_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (company_ruc) REFERENCES companies (company_ruc) ON DELETE CASCADE,
+    FOREIGN KEY (bank_transaction_id) REFERENCES bank_transactions (id) ON DELETE SET NULL,
+    UNIQUE (company_ruc, comprobante_ref)
+);
+
 CREATE TABLE IF NOT EXISTS risk_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     company_ruc TEXT NOT NULL,
@@ -117,12 +132,19 @@ CREATE INDEX IF NOT EXISTS idx_bank_company_fecha
 CREATE INDEX IF NOT EXISTS idx_bank_company_purchase
     ON bank_transactions (company_ruc, sire_purchase_id);
 
+CREATE INDEX IF NOT EXISTS idx_pos_company_fecha
+    ON pos_sales (company_ruc, fecha_venta);
+
+CREATE INDEX IF NOT EXISTS idx_pos_company_canal_estado
+    ON pos_sales (company_ruc, canal, estado_conciliacion);
+
 CREATE INDEX IF NOT EXISTS idx_alerts_company_status
     ON risk_alerts (company_ruc, status);
 """
 
 DROP_TABLES_SQL = """
 DROP TABLE IF EXISTS risk_alerts;
+DROP TABLE IF EXISTS pos_sales;
 DROP TABLE IF EXISTS bank_transactions;
 DROP TABLE IF EXISTS sire_purchases;
 DROP TABLE IF EXISTS companies;
@@ -182,6 +204,39 @@ def ensure_sire_prediction_columns(conn: sqlite3.Connection) -> None:
             )
 
 
+def ensure_pos_sales_table(conn: sqlite3.Connection) -> None:
+    """Crea la tabla ``pos_sales`` y sus índices si aún no existen en la BD."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS pos_sales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_ruc TEXT NOT NULL,
+            fecha_venta TEXT NOT NULL,
+            canal TEXT NOT NULL CHECK (canal IN ('YAPE', 'PLIN', 'IZIPAY', 'NIUBIZ')),
+            comprobante_ref TEXT NOT NULL,
+            monto_bruto REAL NOT NULL,
+            estado_conciliacion TEXT NOT NULL DEFAULT 'PENDIENTE',
+            bank_transaction_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (company_ruc) REFERENCES companies (company_ruc) ON DELETE CASCADE,
+            FOREIGN KEY (bank_transaction_id) REFERENCES bank_transactions (id) ON DELETE SET NULL,
+            UNIQUE (company_ruc, comprobante_ref)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pos_company_fecha
+            ON pos_sales (company_ruc, fecha_venta);
+
+        CREATE INDEX IF NOT EXISTS idx_pos_company_canal_estado
+            ON pos_sales (company_ruc, canal, estado_conciliacion);
+        """
+    )
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(pos_sales)")}
+    if "bank_transaction_id" not in existing:
+        conn.execute(
+            "ALTER TABLE pos_sales ADD COLUMN bank_transaction_id INTEGER REFERENCES bank_transactions(id) ON DELETE SET NULL"
+        )
+
+
 def init_db(db_path: Path | str | None = None, *, reset: bool = False) -> Path:
     """Crea las tablas e índices del esquema en SQLite.
 
@@ -195,6 +250,7 @@ def init_db(db_path: Path | str | None = None, *, reset: bool = False) -> Path:
             conn.executescript(DROP_TABLES_SQL)
         conn.executescript(SCHEMA_SQL)
         ensure_sire_prediction_columns(conn)
+        ensure_pos_sales_table(conn)
     return resolved
 
 
