@@ -128,7 +128,7 @@ class PCGEClassifier:
             else pd.Series(0.0, index=df.index)
         )
         total_pen = np.where(moneda == "PEN", total_cp, total_cp * tipo_cambio)
-        work["log_monto_pen"] = np.log1p(np.clip(total_pen, a_min=0.0, a_max=None))
+        work["log_monto_pen"] = np.log1p(np.abs(total_pen))
 
         for col in CATEGORICAL_COLS:
             if col in df.columns:

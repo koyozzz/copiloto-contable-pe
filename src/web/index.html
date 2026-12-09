@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copiloto Contable PE</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: { accent: '#265ef7', line: '#e2e8f0', canvas: '#f8fafc' },
+          fontFamily: { sans: ['-apple-system', 'BlinkMacSystemFont', 'Inter', 'sans-serif'] }
+        }
+      }
+    };
+  </script>
+  <style>
+    html, body { background: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; color: #0f172a; }
+    .num { font-variant-numeric: tabular-nums; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; }
+    .th { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #64748b; text-align: left; padding: 10px 14px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+    .td { padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 13px; vertical-align: middle; }
+    tbody tr { transition: opacity .35s ease, transform .35s ease, background-color .15s ease; }
+    tbody tr:hover { background: #fafcff; }
+    tr.row-out { opacity: 0; transform: translateX(24px); }
+    .btn { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; padding: 7px 14px; border-radius: 8px; transition: all .15s ease; cursor: pointer; white-space: nowrap; }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .btn-primary { background: #265ef7; color: #fff; border: 1px solid #265ef7; }
+    .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+    .btn-secondary { background: #fff; color: #0f172a; border: 1px solid #e2e8f0; }
+    .btn-secondary:hover:not(:disabled) { background: #f1f5f9; }
+    .tab { padding: 10px 2px; margin-right: 24px; font-size: 14px; font-weight: 500; color: #64748b; border-bottom: 2px solid transparent; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+    .tab:hover { color: #0f172a; }
+    .tab.active { color: #265ef7; border-bottom-color: #265ef7; }
+    .badge { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap; }
+    .b-green { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+    .b-amber { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+    .b-red { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .b-blue { background: #eff4ff; color: #265ef7; border-color: #c7d7fe; }
+    .b-gray { background: #f1f5f9; color: #475569; border-color: #e2e8f0; }
+    select, input[type="search"] { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px; padding: 7px 10px; color: #0f172a; outline: none; }
+    select:focus, input[type="search"]:focus { border-color: #265ef7; box-shadow: 0 0 0 3px rgba(38,94,247,.12); }
+    .dropzone { border: 1.5px dashed #cbd5e1; border-radius: 10px; padding: 14px; transition: all .15s ease; background: #fcfdff; }
+    .dropzone.drag { border-color: #265ef7; background: #eff4ff; }
+    .spinner { width: 13px; height: 13px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; display: inline-block; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .toast { animation: toast-in .25s ease; }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+    .truncate-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .panel-anim { transition: grid-template-rows .25s ease; display: grid; }
+  </style>
+</head>
+<body class="min-h-screen">
+
+  <!-- HEADER FIJO -->
+  <header class="fixed top-0 inset-x-0 z-40 bg-white border-b border-line">
+    <div class="max-w-[1400px] mx-auto px-6 h-16 flex items-center gap-5">
+      <div class="flex items-center gap-3 shrink-0">
+        <h1 class="text-[17px] font-semibold tracking-tight">Copiloto Contable PE</h1>
+        <span id="server-badge" class="badge b-gray"><span class="w-1.5 h-1.5 rounded-full bg-slate-400 mr-1.5"></span>Conectando…</span>
+      </div>
+      <div class="flex items-center gap-2 ml-2">
+        <select id="sel-company" class="max-w-[260px]" aria-label="Empresa"></select>
+        <select id="sel-periodo" aria-label="Periodo"></select>
+      </div>
+      <div class="ml-auto flex items-center gap-2">
+        <button id="btn-retrain" class="btn btn-secondary">Reentrenar Modelo ML</button>
+        <button id="btn-export" class="btn btn-primary">Descargar Excel CONCAR</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1400px] mx-auto px-6 pt-24 pb-16">
+
+    <!-- KPIs -->
+    <section class="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      <div class="card p-4">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Comprobantes</p>
+        <p id="kpi-total" class="num text-3xl font-semibold mt-2">–</p>
+        <p id="kpi-total-sub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Auto-aprobados</p>
+        <p class="mt-2 flex items-baseline gap-2"><span id="kpi-auto-pct" class="num text-3xl font-semibold">–</span><span id="kpi-auto-cnt" class="num text-sm text-slate-500"></span></p>
+        <p class="text-xs text-slate-500 mt-1">Auto + validados</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Pendientes Revisión Manual</p>
+        <p id="kpi-review" class="num text-3xl font-semibold mt-2 text-amber-600">–</p>
+        <p id="kpi-review-sub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Conciliados Banco/POS</p>
+        <p id="kpi-conc" class="num text-3xl font-semibold mt-2">–</p>
+        <p id="kpi-conc-sub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Alertas Tributarias</p>
+        <p id="kpi-alerts" class="num text-3xl font-semibold mt-2 text-red-600">–</p>
+        <p id="kpi-alerts-sub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+    </section>
+
+    <!-- PANEL CARGA DE ARCHIVOS -->
+    <section class="card mt-5">
+      <button id="upload-toggle" class="w-full flex items-center justify-between px-5 py-3.5 text-left">
+        <span class="text-sm font-medium">Carga de archivos <span class="text-slate-500 font-normal">· Propuesta SIRE, XML UBL 2.1 y extracto bancario</span></span>
+        <svg id="upload-chevron" class="w-4 h-4 text-slate-500 transition-transform" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.17l3.71-3.94a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
+      </button>
+      <div id="upload-panel" class="hidden border-t border-line p-5">
+        <div class="grid md:grid-cols-2 gap-4">
+          <!-- SIRE -->
+          <div id="dz-sire" class="dropzone">
+            <p class="text-sm font-medium">Propuesta SIRE <span class="text-slate-500 font-normal">(.txt / .zip)</span> + XML UBL 2.1 <span class="text-slate-500 font-normal">(opcional)</span></p>
+            <div class="mt-3 grid grid-cols-2 gap-3 text-xs">
+              <label class="block">
+                <span class="text-slate-500">Archivo SIRE</span>
+                <input id="file-sire" type="file" accept=".txt,.zip" class="mt-1 block w-full text-xs file:mr-2 file:rounded-md file:border file:border-line file:bg-white file:px-2.5 file:py-1.5 file:text-xs" />
+              </label>
+              <label class="block">
+                <span class="text-slate-500">XMLs (varios)</span>
+                <input id="file-xml" type="file" accept=".xml,.zip" multiple class="mt-1 block w-full text-xs file:mr-2 file:rounded-md file:border file:border-line file:bg-white file:px-2.5 file:py-1.5 file:text-xs" />
+              </label>
+            </div>
+            <div class="mt-3 flex items-center gap-3">
+              <button id="btn-upload-sire" class="btn btn-primary">Procesar SIRE</button>
+              <span id="upload-sire-status" class="text-xs text-slate-500"></span>
+            </div>
+          </div>
+          <!-- BANCO -->
+          <div id="dz-bank" class="dropzone">
+            <p class="text-sm font-medium">Extracto bancario <span class="text-slate-500 font-normal">(.csv / .xlsx · BCP, BBVA, Interbank)</span></p>
+            <div class="mt-3 text-xs">
+              <label class="block">
+                <span class="text-slate-500">Archivo del extracto</span>
+                <input id="file-bank" type="file" accept=".csv,.xlsx,.xlsm,.xls" class="mt-1 block w-full text-xs file:mr-2 file:rounded-md file:border file:border-line file:bg-white file:px-2.5 file:py-1.5 file:text-xs" />
+              </label>
+            </div>
+            <div class="mt-3 flex items-center gap-3">
+              <button id="btn-upload-bank" class="btn btn-primary">Procesar extracto</button>
+              <span id="upload-bank-status" class="text-xs text-slate-500"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PESTAÑAS -->
+    <nav class="mt-7 border-b border-line flex items-end">
+      <button class="tab active" data-tab="review">Revisión Manual (HITL)
+        <span id="badge-review" class="badge b-amber num">0</span></button>
+      <button class="tab" data-tab="ledger">Libro de Compras y Conciliación</button>
+      <button class="tab" data-tab="audit">Pre-Auditoría SUNAT
+        <span id="badge-audit" class="badge b-red num">0</span></button>
+    </nav>
+
+    <!-- TAB 1: REVISIÓN -->
+    <section id="tab-review" class="mt-5">
+      <div class="card overflow-x-auto">
+        <table class="w-full min-w-[1100px]">
+          <thead><tr>
+            <th class="th">Fecha</th><th class="th">Comprobante</th><th class="th">Proveedor</th>
+            <th class="th">Glosa</th><th class="th text-right" style="text-align:right">Total</th>
+            <th class="th">Confianza</th><th class="th">Cuenta PCGE</th><th class="th"></th>
+          </tr></thead>
+          <tbody id="tbody-review"></tbody>
+        </table>
+        <div id="empty-review" class="hidden p-10 text-center text-sm text-slate-500">Sin comprobantes pendientes de revisión en este periodo.</div>
+      </div>
+    </section>
+
+    <!-- TAB 2: LIBRO -->
+    <section id="tab-ledger" class="mt-5 hidden">
+      <div class="mb-3 flex items-center gap-3">
+        <input id="search-ledger" type="search" placeholder="Buscar por proveedor, RUC o glosa…" class="w-full max-w-md" />
+        <span id="ledger-count" class="text-xs text-slate-500 num"></span>
+      </div>
+      <div class="card overflow-x-auto">
+        <table class="w-full min-w-[1200px]">
+          <thead><tr>
+            <th class="th">Fecha</th><th class="th">Comprobante</th><th class="th">Proveedor</th>
+            <th class="th">Glosa</th><th class="th" style="text-align:right">Total</th>
+            <th class="th">Cuenta Gasto</th><th class="th">Cuenta Destino</th>
+            <th class="th">Estado Revisión</th><th class="th">Conciliación Bancaria</th>
+          </tr></thead>
+          <tbody id="tbody-ledger"></tbody>
+        </table>
+        <div id="empty-ledger" class="hidden p-10 text-center text-sm text-slate-500">Sin resultados.</div>
+      </div>
+    </section>
+
+    <!-- TAB 3: AUDITORÍA -->
+    <section id="tab-audit" class="mt-5 hidden">
+      <div id="audit-summary" class="flex flex-wrap gap-2 mb-4"></div>
+      <div id="audit-list" class="grid gap-3"></div>
+      <div id="empty-audit" class="hidden card p-10 text-center text-sm text-slate-500">Sin alertas tributarias en este periodo.</div>
+    </section>
+  </main>
+
+  <!-- TOASTS -->
+  <div id="toasts" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 items-end"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const PCGE_ACCOUNTS = ['6011','6021','6031','6032','6311','6321','6322','6323','6343','6352','6361','6363','6364','6371','6391','6511','6561'];
+  const API = ''; // mismo origen que FastAPI
+
+  const state = { companies: [], ruc: null, periodo: null, purchases: [], alerts: [], dashboard: null };
+  const $ = (id) => document.getElementById(id);
+
+  // ---------- Utilidades ----------
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  const money = (n) => Number(n ?? 0).toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const curr = (m) => (m === 'USD' ? 'US$' : 'S/');
+  const fmtPeriodo = (p) => {
+    const meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+    const s = String(p);
+    return s.length === 6 ? `${meses[parseInt(s.slice(4), 10) - 1] || s.slice(4)} ${s.slice(0, 4)} (${s})` : s;
+  };
+
+  async function api(path, options = {}) {
+    const res = await fetch(API + path, options);
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { const j = await res.json(); detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail ?? j); } catch (_) {}
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
+  function toast(message, type = 'info', ms = 4200) {
+    const styles = {
+      success: 'border-emerald-200 text-emerald-800',
+      error: 'border-red-200 text-red-800',
+      info: 'border-line text-slate-800'
+    };
+    const dot = { success: 'bg-emerald-500', error: 'bg-red-500', info: 'bg-accent' };
+    const el = document.createElement('div');
+    el.className = `toast card px-4 py-3 text-[13px] shadow-lg flex items-start gap-2.5 max-w-sm ${styles[type] || styles.info}`;
+    el.innerHTML = `<span class="mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${dot[type] || dot.info}"></span><span>${esc(message)}</span>`;
+    $('toasts').appendChild(el);
+    setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, ms);
+  }
+
+  function setLoading(btn, loading, label) {
+    if (loading) {
+      btn.dataset.label = btn.textContent;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spinner"></span>${esc(label || 'Procesando…')}`;
+    } else {
+      btn.disabled = false;
+      btn.textContent = btn.dataset.label || btn.textContent;
+    }
+  }
+
+  // ---------- Badges ----------
+  function revisionBadge(estado) {
+    const e = String(estado || '').toLowerCase();
+    if (e === 'validado') return '<span class="badge b-blue">Validado</span>';
+    if (e === 'auto') return '<span class="badge b-green">Auto</span>';
+    if (e === 'revisar') return '<span class="badge b-amber">Revisar</span>';
+    return '<span class="badge b-gray">Sin clasificar</span>';
+  }
+  function conciliacionBadge(estado) {
+    const e = String(estado || '');
+    if (e === 'CONCILIADO_AUTO') return '<span class="badge b-green">Conciliado</span>';
+    if (e === 'CONCILIADO_POS') return '<span class="badge b-green">Conciliado POS</span>';
+    if (e === 'REVISION') return '<span class="badge b-amber">En revisión</span>';
+    return '<span class="badge b-gray">Pendiente</span>';
+  }
+  function severityBadge(sev) {
+    const map = { ALTA: 'b-red', MEDIA: 'b-amber', BAJA: 'b-blue' };
+    return `<span class="badge ${map[sev] || 'b-gray'}">${esc(sev)}</span>`;
+  }
+  function confBar(c) {
+    if (c === null || c === undefined) return '<span class="text-slate-400 text-xs">–</span>';
+    const pct = Math.round(Number(c) * 100);
+    const color = pct >= 85 ? '#10b981' : pct >= 60 ? '#f59e0b' : '#ef4444';
+    return `<div class="flex items-center gap-2 min-w-[110px]">
+      <div class="flex-1 h-1.5 rounded-full bg-slate-100 overflow-hidden"><div class="h-full rounded-full" style="width:${pct}%;background:${color}"></div></div>
+      <span class="num text-xs text-slate-600 w-9 text-right">${pct}%</span></div>`;
+  }
+
+  // ---------- Header: salud, empresas, periodos ----------
+  async function checkHealth() {
+    const b = $('server-badge');
+    try {
+      const h = await api('/health');
+      b.className = 'badge b-green';
+      b.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5"></span>Conectado';
+      b.title = `SQLite: ${h.counts.sire_purchases} compras · ${h.counts.bank_transactions} movimientos`;
+    } catch (e) {
+      b.className = 'badge b-red';
+      b.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span>Sin conexión';
+    }
+  }
+
+  function fillCompanySelect() {
+    $('sel-company').innerHTML = state.companies
+      .map((c) => `<option value="${esc(c.company_ruc)}">${esc(c.razon_social)} · ${esc(c.company_ruc)}</option>`).join('');
+    $('sel-company').value = state.ruc;
+  }
+  function fillPeriodoSelect() {
+    const comp = state.companies.find((c) => c.company_ruc === state.ruc);
+    const periodos = (comp && comp.periodos && comp.periodos.length ? comp.periodos : []).slice();
+    if (state.periodo && !periodos.includes(state.periodo)) periodos.push(state.periodo);
+    periodos.sort();
+    $('sel-periodo').innerHTML = periodos.map((p) => `<option value="${esc(p)}">${esc(fmtPeriodo(p))}</option>`).join('');
+    if (!periodos.includes(state.periodo)) state.periodo = periodos[periodos.length - 1] || null;
+    $('sel-periodo').value = state.periodo || '';
+  }
+
+  async function loadCompanies(keepSelection = false) {
+    const data = await api('/companies');
+    state.companies = data.companies;
+    if (!state.companies.length) { toast('No hay empresas registradas en la base de datos.', 'info'); return; }
+    if (!keepSelection || !state.companies.some((c) => c.company_ruc === state.ruc)) {
+      state.ruc = state.companies[0].company_ruc;
+      state.periodo = null;
+    }
+    fillCompanySelect();
+    const comp = state.companies.find((c) => c.company_ruc === state.ruc);
+    if (!keepSelection || !state.periodo) {
+      state.periodo = comp.periodos.length ? comp.periodos[comp.periodos.length - 1] : null;
+    }
+    fillPeriodoSelect();
+  }
+
+  // ---------- Carga de datos de la vista ----------
+  async function refreshAll() {
+    if (!state.ruc || !state.periodo) return;
+    const base = `${encodeURIComponent(state.ruc)}/${encodeURIComponent(state.periodo)}`;
+    try {
+      const [dash, purch, alerts] = await Promise.all([
+        api(`/dashboard/${base}`),
+        api(`/purchases/${base}`),
+        api(`/alerts/${base}`)
+      ]);
+      state.dashboard = dash;
+      state.purchases = purch.purchases;
+      state.alerts = alerts.alertas;
+      renderKpis();
+      renderReview();
+      renderLedger();
+      renderAudit(alerts);
+    } catch (e) {
+      toast(`No se pudo cargar el periodo: ${e.message}`, 'error');
+    }
+  }
+
+  // ---------- KPIs ----------
+  function renderKpis() {
+    const d = state.dashboard;
+    if (!d) return;
+    const total = d.clasificacion.total_compras;
+    const auto = d.clasificacion.auto_clasificadas;
+    const rev = d.clasificacion.revision_manual;
+    const pct = total ? (auto / total) * 100 : 0;
+    $('kpi-total').textContent = total.toLocaleString('es-PE');
+    $('kpi-total-sub').textContent = d.company.rubro.replaceAll('_', ' ').toLowerCase();
+    $('kpi-auto-pct').textContent = `${pct.toFixed(1)}%`;
+    $('kpi-auto-cnt').textContent = `${auto.toLocaleString('es-PE')} de ${total.toLocaleString('es-PE')}`;
+    $('kpi-review').textContent = rev.toLocaleString('es-PE');
+    $('kpi-review-sub').textContent = d.clasificacion.sin_clasificar > 0 ? `${d.clasificacion.sin_clasificar} sin clasificar` : 'Requieren validación contable';
+    const c = d.conciliacion;
+    const concPct = c.movimientos_bancarios > 0 ? c.porcentaje_conciliado : c.porcentaje_compras_conciliadas;
+    $('kpi-conc').textContent = `${Number(concPct).toFixed(1)}%`;
+    $('kpi-conc-sub').textContent = `${c.compras_conciliadas} de ${total} compras · ${c.tickets_pos_conciliados}/${c.tickets_pos} tickets POS`;
+    $('kpi-alerts').textContent = d.riesgo.total_alertas.toLocaleString('es-PE');
+    const s = d.riesgo.por_severidad;
+    $('kpi-alerts-sub').textContent = `${s.ALTA || 0} alta · ${s.MEDIA || 0} media · ${s.BAJA || 0} baja`;
+    $('badge-review').textContent = rev;
+    $('badge-audit').textContent = d.riesgo.total_alertas;
+  }
+
+  async function refreshKpisOnly() {
+    const base = `${encodeURIComponent(state.ruc)}/${encodeURIComponent(state.periodo)}`;
+    try { state.dashboard = await api(`/dashboard/${base}`); renderKpis(); } catch (_) {}
+  }
+
+  // ---------- Pestaña 1: Revisión HITL ----------
+  function reviewRows() { return state.purchases.filter((p) => String(p.estado_revision || '').toLowerCase() === 'revisar'); }
+
+  function renderReview() {
+    const rows = reviewRows();
+    $('badge-review').textContent = rows.length;
+    $('empty-review').classList.toggle('hidden', rows.length > 0);
+    $('tbody-review').innerHTML = rows.map((p) => {
+      const sel = p.cuenta_gasto_pred && PCGE_ACCOUNTS.includes(String(p.cuenta_gasto_pred)) ? String(p.cuenta_gasto_pred) : '';
+      const options = (sel ? '' : '<option value="" selected disabled>Elegir…</option>') +
+        PCGE_ACCOUNTS.map((a) => `<option value="${a}" ${a === sel ? 'selected' : ''}>${a}</option>`).join('');
+      return `<tr data-id="${p.id}">
+        <td class="td num whitespace-nowrap">${esc(p.fecha_emision)}</td>
+        <td class="td num whitespace-nowrap font-medium">${esc(p.serie)}-${esc(p.numero)}</td>
+        <td class="td"><div class="font-medium truncate-2 max-w-[240px]">${esc(p.razon_social_proveedor)}</div><div class="num text-xs text-slate-500">${esc(p.ruc_proveedor)}</div></td>
+        <td class="td text-slate-600"><div class="truncate-2 max-w-[300px]" title="${esc(p.glosa_items)}">${esc(p.glosa_items)}</div></td>
+        <td class="td num text-right whitespace-nowrap font-medium">${curr(p.moneda)} ${money(p.total_cp)}</td>
+        <td class="td">${confBar(p.confianza)}</td>
+        <td class="td"><select class="num" data-role="cuenta">${options}</select></td>
+        <td class="td text-right"><button class="btn btn-primary" data-role="approve">Aprobar</button></td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function approveRow(tr) {
+    const id = Number(tr.dataset.id);
+    const select = tr.querySelector('[data-role="cuenta"]');
+    const btn = tr.querySelector('[data-role="approve"]');
+    if (!select.value) { toast('Selecciona una cuenta PCGE antes de aprobar.', 'error'); return; }
+    setLoading(btn, true, 'Aprobando');
+    try {
+      const updated = await api(`/purchases/${id}/validate`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cuenta_gasto: select.value })
+      });
+      const idx = state.purchases.findIndex((p) => p.id === id);
+      if (idx >= 0) state.purchases[idx] = { ...state.purchases[idx], ...updated };
+      tr.classList.add('row-out');
+      setTimeout(() => {
+        tr.remove();
+        const remaining = reviewRows().length;
+        $('badge-review').textContent = remaining;
+        $('empty-review').classList.toggle('hidden', remaining > 0);
+      }, 360);
+      renderLedger();
+      refreshKpisOnly();
+      toast(`Comprobante ${updated.serie}-${updated.numero} validado con cuenta ${updated.cuenta_gasto_final} (destino ${updated.cuenta_destino_pred}).`, 'success');
+    } catch (e) {
+      setLoading(btn, false);
+      toast(`No se pudo aprobar: ${e.message}`, 'error');
+    }
+  }
+
+  // ---------- Pestaña 2: Libro ----------
+  function renderLedger() {
+    const q = $('search-ledger').value.trim().toLowerCase();
+    const rows = state.purchases.filter((p) => !q ||
+      `${p.razon_social_proveedor} ${p.ruc_proveedor} ${p.glosa_items} ${p.serie}-${p.numero}`.toLowerCase().includes(q));
+    $('ledger-count').textContent = `${rows.length.toLocaleString('es-PE')} de ${state.purchases.length.toLocaleString('es-PE')} comprobantes`;
+    $('empty-ledger').classList.toggle('hidden', rows.length > 0);
+    $('tbody-ledger').innerHTML = rows.map((p) => `<tr>
+      <td class="td num whitespace-nowrap">${esc(p.fecha_emision)}</td>
+      <td class="td num whitespace-nowrap font-medium">${esc(p.serie)}-${esc(p.numero)}</td>
+      <td class="td"><div class="font-medium truncate-2 max-w-[240px]">${esc(p.razon_social_proveedor)}</div><div class="num text-xs text-slate-500">${esc(p.ruc_proveedor)}</div></td>
+      <td class="td text-slate-600"><div class="truncate-2 max-w-[280px]" title="${esc(p.glosa_items)}">${esc(p.glosa_items)}</div></td>
+      <td class="td num text-right whitespace-nowrap font-medium">${curr(p.moneda)} ${money(p.total_cp)}</td>
+      <td class="td num">${esc(p.cuenta_gasto_final || p.cuenta_gasto_pred || '–')}</td>
+      <td class="td num">${esc(p.cuenta_destino_pred || '–')}</td>
+      <td class="td">${revisionBadge(p.estado_revision)}</td>
+      <td class="td">${conciliacionBadge(p.estado_conciliacion)}</td>
+    </tr>`).join('');
+  }
+
+  // ---------- Pestaña 3: Auditoría ----------
+  function typeLabel(t) {
+    return ({
+      BANCARIZACION_LEY_28194: 'Bancarización Ley 28194',
+      DUPLICADO_COMPROBANTE: 'Posible duplicado',
+      ANOMALIA_MONTO_ML: 'Gasto atípico (ML)',
+      SIN_CRUCE_BANCARIO: 'Sin cruce bancario'
+    })[t] || t;
+  }
+  function renderAudit(data) {
+    const s = data.por_severidad || {};
+    $('audit-summary').innerHTML = ['ALTA', 'MEDIA', 'BAJA']
+      .map((k) => `<span class="card px-3 py-1.5 text-xs flex items-center gap-2">${severityBadge(k)}<span class="num font-semibold">${s[k] || 0}</span></span>`).join('');
+    $('empty-audit').classList.toggle('hidden', data.alertas.length > 0);
+    $('audit-list').innerHTML = data.alertas.map((a) => `
+      <article class="card p-4 flex gap-4 items-start">
+        <div class="pt-0.5">${severityBadge(a.severity)}</div>
+        <div class="flex-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h3 class="text-sm font-semibold">${esc(typeLabel(a.alert_type))}</h3>
+            <span class="num text-xs text-slate-500">${esc(a.comprobante)} · ${esc(a.fecha_emision)}</span>
+          </div>
+          <p class="text-[13px] text-slate-700 mt-1.5 leading-relaxed">${esc(a.description)}</p>
+          <p class="text-xs text-slate-500 mt-1.5">${esc(a.razon_social_proveedor)} · RUC <span class="num">${esc(a.ruc_proveedor || '')}</span></p>
+        </div>
+        <div class="text-right shrink-0">
+          <p class="num text-sm font-semibold">${curr(a.moneda)} ${money(a.total_cp)}</p>
+          <p class="num text-[11px] text-slate-400 mt-1">score ${Number(a.score).toFixed(3)}</p>
+        </div>
+      </article>`).join('');
+  }
+
+  // ---------- Acciones de cabecera ----------
+  async function retrain() {
+    const btn = $('btn-retrain');
+    setLoading(btn, true, 'Reentrenando…');
+    try {
+      const r = await api('/model/retrain', { method: 'POST' });
+      toast(`Modelo reentrenado: ${r.total_entrenados.toLocaleString('es-PE')} registros (accuracy ${(r.accuracy_train * 100).toFixed(1)}%, ${r.desglose.validados} validados).`, 'success', 6000);
+    } catch (e) {
+      toast(`No se pudo reentrenar: ${e.message}`, 'error');
+    } finally { setLoading(btn, false); }
+  }
+
+  function exportConcar() {
+    if (!state.ruc || !state.periodo) { toast('Selecciona empresa y periodo.', 'error'); return; }
+    const a = document.createElement('a');
+    a.href = `/export/concar/${encodeURIComponent(state.ruc)}/${encodeURIComponent(state.periodo)}`;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast('Generando Excel CONCAR con comprobantes auto y validados…', 'info');
+  }
+
+  // ---------- Carga de archivos ----------
+  async function uploadSire() {
+    const f = $('file-sire').files[0];
+    if (!f) { toast('Selecciona un archivo SIRE (.txt o .zip).', 'error'); return; }
+    const fd = new FormData();
+    fd.append('sire_file', f);
+    for (const x of $('file-xml').files) fd.append('xml_files', x);
+    const btn = $('btn-upload-sire');
+    setLoading(btn, true, 'Procesando…');
+    try {
+      const r = await api('/process/sire', { method: 'POST', body: fd });
+      $('upload-sire-status').textContent = `${r.registros_procesados} compras · ${r.xml_enriquecidos}/${r.xml_recibidos} XML`;
+      toast(`SIRE procesado: ${r.registros_procesados} compras, ${r.clasificacion.auto_aprobadas} auto y ${r.clasificacion.revision_manual} a revisión, ${r.auditoria.total_alertas} alertas.`, 'success', 6000);
+      state.ruc = r.company_ruc; state.periodo = r.periodo;
+      await loadCompanies(true);
+      await refreshAll();
+    } catch (e) {
+      toast(`Error al procesar SIRE: ${e.message}`, 'error', 6000);
+    } finally { setLoading(btn, false); }
+  }
+
+  async function uploadBank() {
+    const f = $('file-bank').files[0];
+    if (!f) { toast('Selecciona un extracto bancario (.csv o .xlsx).', 'error'); return; }
+    const fd = new FormData();
+    fd.append('bank_file', f);
+    const btn = $('btn-upload-bank');
+    setLoading(btn, true, 'Procesando…');
+    try {
+      const r = await api('/process/bank', { method: 'POST', body: fd });
+      $('upload-bank-status').textContent = `${r.movimientos_nuevos} nuevos · ${r.conciliados_auto} conciliados`;
+      toast(`Extracto procesado: ${r.movimientos_leidos} movimientos, ${r.conciliados_auto} conciliados, ${r.revision_manual} en revisión, ${r.pendientes} pendientes.`, 'success', 6000);
+      await refreshAll();
+    } catch (e) {
+      toast(`Error al procesar extracto: ${e.message}`, 'error', 6000);
+    } finally { setLoading(btn, false); }
+  }
+
+  function setupDropzone(id, inputId) {
+    const dz = $(id);
+    ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
+    ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
+    dz.addEventListener('drop', (e) => {
+      const files = e.dataTransfer.files;
+      if (!files.length) return;
+      if (id === 'dz-sire') {
+        const main = [...files].find((f) => /\.(txt|zip)$/i.test(f.name));
+        const xmls = [...files].filter((f) => /\.xml$/i.test(f.name));
+        const dt = new DataTransfer();
+        if (main) { dt.items.add(main); $('file-sire').files = dt.files; }
+        if (xmls.length) { const dx = new DataTransfer(); xmls.forEach((x) => dx.items.add(x)); $('file-xml').files = dx.files; }
+      } else {
+        const dt = new DataTransfer(); dt.items.add(files[0]); $(inputId).files = dt.files;
+      }
+    });
+  }
+
+  // ---------- Eventos ----------
+  function switchTab(name) {
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+    ['review', 'ledger', 'audit'].forEach((n) => $(`tab-${n}`).classList.toggle('hidden', n !== name));
+  }
+
+  function bindEvents() {
+    document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+    $('sel-company').addEventListener('change', async (e) => {
+      state.ruc = e.target.value; state.periodo = null;
+      const comp = state.companies.find((c) => c.company_ruc === state.ruc);
+      state.periodo = comp && comp.periodos.length ? comp.periodos[comp.periodos.length - 1] : null;
+      fillPeriodoSelect();
+      await refreshAll();
+    });
+    $('sel-periodo').addEventListener('change', async (e) => { state.periodo = e.target.value; await refreshAll(); });
+    $('btn-retrain').addEventListener('click', retrain);
+    $('btn-export').addEventListener('click', exportConcar);
+    $('btn-upload-sire').addEventListener('click', uploadSire);
+    $('btn-upload-bank').addEventListener('click', uploadBank);
+    $('search-ledger').addEventListener('input', renderLedger);
+    $('upload-toggle').addEventListener('click', () => {
+      const panel = $('upload-panel');
+      panel.classList.toggle('hidden');
+      $('upload-chevron').style.transform = panel.classList.contains('hidden') ? '' : 'rotate(180deg)';
+    });
+    $('tbody-review').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-role="approve"]');
+      if (btn) approveRow(btn.closest('tr'));
+    });
+    setupDropzone('dz-sire', 'file-sire');
+    setupDropzone('dz-bank', 'file-bank');
+  }
+
+  async function init() {
+    bindEvents();
+    await checkHealth();
+    setInterval(checkHealth, 30000);
+    try {
+      await loadCompanies(false);
+      await refreshAll();
+    } catch (e) {
+      toast(`No se pudo conectar con la API: ${e.message}`, 'error', 7000);
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

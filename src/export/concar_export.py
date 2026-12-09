@@ -97,16 +97,29 @@ def _resolve_expense_account(record: dict[str, Any]) -> str:
     return str(cuenta).strip()
 
 
+def _normalize_tipo_cp(value: Any) -> str:
+    raw = str(value or "").strip()
+    return raw.zfill(2) if raw.isdigit() and len(raw) == 1 else raw
+
+
+def _is_credit_note(record: dict[str, Any]) -> bool:
+    """Identifica Notas de Crédito (tipo_cp == '07') o comprobantes con importe negativo."""
+    tipo_cp = _normalize_tipo_cp(record.get("tipo_cp"))
+    total = float(record.get("total_cp") or 0.0)
+    base = float(record.get("base_imponible") or 0.0)
+    return tipo_cp == "07" or total < 0.0 or base < 0.0
+
+
 def _compute_pen_usd_amounts(
     record: dict[str, Any],
 ) -> tuple[dict[str, float], dict[str, float]]:
-    base = float(record.get("base_imponible") or 0.0) + float(
-        record.get("otros_tributos") or 0.0
+    base = abs(float(record.get("base_imponible") or 0.0)) + abs(
+        float(record.get("otros_tributos") or 0.0)
     )
-    igv = float(record.get("igv") or 0.0)
-    total = float(record.get("total_cp") or 0.0)
+    igv = abs(float(record.get("igv") or 0.0))
+    total = abs(float(record.get("total_cp") or 0.0))
     moneda = str(record.get("moneda") or "PEN").upper()
-    tc = float(record.get("tipo_cambio") or 1.0)
+    tc = abs(float(record.get("tipo_cambio") or 1.0)) or 1.0
 
     if moneda == "PEN":
         pen = {
@@ -138,15 +151,22 @@ def build_concar_asiento_lines(
     record: dict[str, Any],
     comprobante_nro: str,
 ) -> list[dict[str, Any]]:
-    """Genera líneas por partida doble de un comprobante de compra CONCAR y valida el cuadre."""
+    """Genera líneas por partida doble de un comprobante de compra CONCAR y valida el cuadre.
+
+    En Notas de Crédito (``tipo_cp == '07'`` o importes negativos), invierte Debe/Haber
+    (cargando ``4212`` y abonando gasto + ``40111``) con importes positivos para mantener
+    el cuadre contable estricto en carga masiva CONCAR. En Notas de Débito (``08``),
+    conserva el sentido normal de compra con ``Tipo_Doc = 'ND'``.
+    """
     cuenta_gasto = _resolve_expense_account(record)
     pen, usd = _compute_pen_usd_amounts(record)
+    is_nc = _is_credit_note(record)
 
     fecha_fmt = _format_concar_date(record["fecha_emision"])
     anexo_ruc = str(record["ruc_proveedor"])
     moneda = str(record.get("moneda") or "PEN").upper()
-    tipo_cambio = round(float(record.get("tipo_cambio") or 1.0), 3)
-    tipo_cp = str(record.get("tipo_cp") or "")
+    tipo_cambio = round(abs(float(record.get("tipo_cambio") or 1.0)) or 1.0, 3)
+    tipo_cp = _normalize_tipo_cp(record.get("tipo_cp"))
     tipo_doc = TIPO_DOC_CONCAR_MAP.get(tipo_cp, tipo_cp)
     serie_numero = f"{record['serie']}-{record['numero']}"
     glosa = _format_glosa(
@@ -178,16 +198,31 @@ def build_concar_asiento_lines(
             "Glosa": glosa,
         }
 
-    lines: list[dict[str, Any]] = [
-        make_line(cuenta_gasto, pen["base"], 0.0, usd["base"], 0.0),
-    ]
-    if float(record.get("igv") or 0.0) > 0.0:
+    has_igv = pen["igv"] > 0.0 or usd["igv"] > 0.0
+    lines: list[dict[str, Any]] = []
+
+    if is_nc:
         lines.append(
-            make_line(CONCAR_CUENTA_IGV, pen["igv"], 0.0, usd["igv"], 0.0)
+            make_line(CONCAR_CUENTA_CXP, pen["total"], 0.0, usd["total"], 0.0)
         )
-    lines.append(
-        make_line(CONCAR_CUENTA_CXP, 0.0, pen["total"], 0.0, usd["total"])
-    )
+        lines.append(
+            make_line(cuenta_gasto, 0.0, pen["base"], 0.0, usd["base"])
+        )
+        if has_igv:
+            lines.append(
+                make_line(CONCAR_CUENTA_IGV, 0.0, pen["igv"], 0.0, usd["igv"])
+            )
+    else:
+        lines.append(
+            make_line(cuenta_gasto, pen["base"], 0.0, usd["base"], 0.0)
+        )
+        if has_igv:
+            lines.append(
+                make_line(CONCAR_CUENTA_IGV, pen["igv"], 0.0, usd["igv"], 0.0)
+            )
+        lines.append(
+            make_line(CONCAR_CUENTA_CXP, 0.0, pen["total"], 0.0, usd["total"])
+        )
 
     sum_debe_pen = round(sum(line["Debe_PEN"] for line in lines), 2)
     sum_haber_pen = round(sum(line["Haber_PEN"] for line in lines), 2)

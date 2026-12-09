@@ -1,13 +1,21 @@
-"""Normalizador de extractos bancarios reales (BCP, BBVA, Interbank) en Excel/CSV.
+"""Normalizador endurecido de extractos bancarios reales (BCP, BBVA, Interbank) en Excel/CSV.
 
-Transforma archivos CSV o Excel (.xlsx) heterogéneos de bancos peruanos hacia
-el esquema exacto de ``bank_transactions`` en ``src/core/database.py``.
+Transforma archivos CSV o Excel (.xlsx/.xls) reales de bancos peruanos hacia el
+esquema exacto de ``bank_transactions`` en ``src/core/database.py``:
+- Auto-detección de codificación (``utf-8-sig``, ``utf-16``, ``utf-8``, ``cp1252``, ``latin-1``)
+  y limpieza profunda de caracteres extraños, mojibake y fórmulas Excel (``="00123"``).
+- Detección automática de la fila real de encabezados tras 4 a 8+ filas de metadata
+  de cuenta en extractos de BCP (Telecrédito / Banca por Internet), BBVA (Net Cash)
+  e Interbank (Banca Empresas).
+- Normalización de fechas (``DD/MM/YYYY``, ``YYYY-MM-DD``, meses en español ``07-Dic-2026``
+  y seriales numéricos de Excel) y signos ``Cargo`` / ``Abono`` (columnas separadas,
+  importe con signo, paréntesis contables, sufijos ``-`` / ``D`` / ``C``).
 """
 
 from __future__ import annotations
 
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import io
 from pathlib import Path
 import re
@@ -48,26 +56,188 @@ SUMMARY_SKIP_KEYWORDS = (
     "SALDO INICIAL",
     "SALDO FINAL",
     "SALDO CONTABLE",
+    "SALDO DISPONIBLE",
     "TOTAL MOVIMIENTOS",
+    "TOTAL CARGOS",
+    "TOTAL ABONOS",
+    "FIN DE ESTADO",
 )
 
-RUC_REGEX = re.compile(r"\b((?:10|15|17|20)\d{9})\b")
-ACCOUNT_REGEX = re.compile(
-    r"(?:cuenta(?:\s+(?:corriente|ahorros|de\s+ahorros|en\s+soles|en\s+dolares|en\s+dólares|soles|dolares|dólares))*|cta\.?(?:\s*cte\.?)?|nro\.?\s*cta\.?)\s*[:\-]?\s*([0-9][0-9\-]{6,24})",
+RUC_REGEX = re.compile(r"\b((?:10|15|16|17|20)\d{9})\b")
+ACCOUNT_LABEL_REGEX = re.compile(
+    r"(?:n(?:ro|um|úm|°|º)?\.?\s*(?:de\s*)?cuenta|cuenta(?:\s+(?:corriente|ahorros|de\s+ahorros|maestra|empresa|en\s+soles|en\s+dolares|en\s+dólares|soles|dolares|dólares))*|cta\.?(?:\s*cte\.?|\s*ahorros)?|c[oó]digo\s+de\s+cuenta)"
+    r"[\s:\-]*([0-9][0-9\-\s]{6,26}[0-9])",
     re.IGNORECASE,
 )
+BANK_ACCOUNT_PATTERN_FALLBACK = re.compile(
+    r"\b(?:19[1-4]-\d{7,8}-\d-\d{2}|0011-\d{4}-\d{10}|[12]00-\d{9,10})\b"
+)
+
+EXCEL_WRAP_PATTERN = re.compile(r'^="(.*)"$')
+CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+ZERO_WIDTH_PATTERN = re.compile(r"[\ufeff\u200b-\u200f\u2060\xad\ufffd]")
+
+MOJIBAKE_MAP: tuple[tuple[str, str], ...] = (
+    ("Ã±", "ñ"),
+    ("Ã‘", "Ñ"),
+    ("Ã¡", "á"),
+    ("Ã©", "é"),
+    ("Ã­", "í"),
+    ("Ã³", "ó"),
+    ("Ãº", "ú"),
+    ("Ã ", "Á"),
+    ("Ã‰", "É"),
+    ("Ã“", "Ó"),
+    ("Ãš", "Ú"),
+    ("Â°", "°"),
+    ("Âº", "º"),
+)
+
+SPANISH_MONTHS: dict[str, str] = {
+    "ene": "01",
+    "enero": "01",
+    "feb": "02",
+    "febrero": "02",
+    "mar": "03",
+    "marzo": "03",
+    "abr": "04",
+    "abril": "04",
+    "may": "05",
+    "mayo": "05",
+    "jun": "06",
+    "junio": "06",
+    "jul": "07",
+    "julio": "07",
+    "ago": "08",
+    "agosto": "08",
+    "sep": "09",
+    "set": "09",
+    "sept": "09",
+    "septiembre": "09",
+    "setiembre": "09",
+    "oct": "10",
+    "octubre": "10",
+    "nov": "11",
+    "noviembre": "11",
+    "dic": "12",
+    "diciembre": "12",
+}
+
+SPANISH_DATE_REGEX = re.compile(
+    r"^(\d{1,2})[\-/.\s]+([a-zA-ZáéíóúÁÉÍÓÚ]{3,10})[\-/.\s]+(\d{2,4})"
+)
+
+DATE_HEADER_ALIASES = {
+    "fecha_operacion",
+    "fecha_de_operacion",
+    "f_operacion",
+    "f_de_operacion",
+    "fecha",
+    "fec_operacion",
+    "fecha_mov",
+    "fecha_movimiento",
+    "fecha_de_movimiento",
+    "fecha_proceso",
+    "fecha_contable",
+    "f_contable",
+}
+
+DESC_HEADER_ALIASES = {
+    "descripcion",
+    "descripcion_operacion",
+    "descripcion_de_operacion",
+    "descripcion_del_movimiento",
+    "descripcion_movimiento",
+    "concepto",
+    "movimiento",
+    "movimientos",
+    "detalle",
+    "glosa",
+    "transaccion",
+    "observaciones",
+}
+
+AMOUNT_SINGLE_ALIASES = {
+    "monto",
+    "importe",
+    "importe_movimiento",
+    "monto_operacion",
+    "monto_movimiento",
+    "cargo_abono",
+    "valor",
+}
+
+CARGO_HEADER_ALIASES = {
+    "cargo",
+    "cargos",
+    "debe",
+    "cargo_debe",
+    "retiro",
+    "retiros",
+    "debito",
+    "debitos",
+    "salida",
+}
+
+ABONO_HEADER_ALIASES = {
+    "abono",
+    "abonos",
+    "haber",
+    "abono_haber",
+    "deposito",
+    "depositos",
+    "credito",
+    "creditos",
+    "ingreso",
+}
+
+ALL_AMOUNT_ALIASES = (
+    AMOUNT_SINGLE_ALIASES | CARGO_HEADER_ALIASES | ABONO_HEADER_ALIASES
+)
 
 
-def _normalize_header(text: str) -> str:
-    clean = unicodedata.normalize("NFKD", str(text or ""))
+def clean_bank_text(value: Any) -> str:
+    """Limpia caracteres de control, basura Unicode, mojibake y envoltorios Excel."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = ZERO_WIDTH_PATTERN.sub("", text)
+    text = text.replace("\xa0", " ").replace("\u202f", " ")
+    text = CONTROL_CHARS_PATTERN.sub(" ", text)
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    for bad, good in MOJIBAKE_MAP:
+        if bad in text:
+            text = text.replace(bad, good)
+    text = text.strip()
+    m_excel = EXCEL_WRAP_PATTERN.match(text)
+    if m_excel:
+        text = m_excel.group(1).strip()
+    elif text.startswith("'") and len(text) > 1:
+        text = text[1:].strip()
+    # Remueve asteriscos/tildes repetidas de impresoras matriciales bancarias pero preserva texto útil
+    text = re.sub(r"[`~^|\\]{2,}", " ", text)
+    return " ".join(text.split())
+
+
+def _normalize_header(text: Any) -> str:
+    raw = clean_bank_text(text).replace("º", "o").replace("°", "")
+    clean = unicodedata.normalize("NFKD", raw)
     clean = "".join(ch for ch in clean if not unicodedata.combining(ch))
     clean = clean.lower().strip()
     clean = re.sub(r"[^a-z0-9]+", "_", clean).strip("_")
+    # Remueve sufijos de moneda frecuentes en encabezados bancarios: "Importe (S/)", "Cargo USD", "Monto S/."
+    clean = re.sub(r"_(s|soles|pen|us|usd|dolares|mn|me)$", "", clean)
     return clean
 
 
 def _decode_bytes(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for encoding in ("utf-8", "cp1252", "latin-1"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
@@ -76,12 +246,12 @@ def _decode_bytes(raw: bytes) -> str:
 
 
 def _detect_bank_from_text(text: str) -> str | None:
-    up = str(text or "").upper()
-    if "INTERBANK" in up or "IBK" in up:
+    up = clean_bank_text(text).upper()
+    if "INTERBANK" in up or "BANCO INTERNACIONAL DEL PERU" in up or re.search(r"\bIBK\b", up):
         return "INTERBANK"
-    if "BBVA" in up or "CONTINENTAL" in up:
+    if "BBVA" in up or "CONTINENTAL" in up or "NET CASH" in up:
         return "BBVA"
-    if "BCP" in up or "CREDITO" in up or "CRÉDITO" in up:
+    if "BCP" in up or "BANCO DE CREDITO" in up or "BANCO DE CRÉDITO" in up or "TELECREDITO" in up or "TELECRÉDITO" in up:
         return "BCP"
     if "SCOTIABANK" in up:
         return "SCOTIABANK"
@@ -89,40 +259,63 @@ def _detect_bank_from_text(text: str) -> str | None:
 
 
 def _detect_currency_from_text(text: str) -> str | None:
-    up = str(text or "").upper()
-    if "USD" in up or "DOLAR" in up or "DÓLAR" in up:
+    up = clean_bank_text(text).upper()
+    if "USD" in up or "US$" in up or "DOLAR" in up or "DÓLAR" in up or "MONEDA EXTRANJERA" in up:
         return "USD"
-    if "PEN" in up or "SOLES" in up or "S/" in up:
+    if "PEN" in up or "SOLES" in up or "S/" in up or "MONEDA NACIONAL" in up:
         return "PEN"
     return None
 
 
-def _parse_amount(value: Any) -> float | None:
+def _parse_amount_with_hint(value: Any) -> tuple[float | None, str | None]:
+    """Parsea un monto bancario y devuelve ``(valor_con_signo, pista_tipo_CR_DR)``."""
     if value is None:
-        return None
-    if isinstance(value, (int, float)) and not pd.isna(value):
-        return float(value)
+        return None, None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not pd.isna(value):
+        return float(value), None
 
-    text = str(value).strip()
-    if not text or text.lower() in {"nan", "none", "null", "-", "--"}:
-        return None
+    text = clean_bank_text(value)
+    if not text or text.lower() in {"nan", "none", "null", "-", "--", "---"}:
+        return None, None
 
     negative = False
+    type_hint: str | None = None
+
     if text.startswith("(") and text.endswith(")"):
         negative = True
         text = text[1:-1].strip()
-    if text.endswith("-"):
-        negative = True
-        text = text[:-1].strip()
 
+    # Sufijos contables tipo "1,250.00-", "1,250.00 DR", "1,250.00 CR", "1,250.00 D", "1,250.00 H"
+    m_suffix = re.search(r"\s*(CR|DR|AB|CA|[+\-CDHA])$", text, flags=re.IGNORECASE)
+    if m_suffix:
+        tok = m_suffix.group(1).upper()
+        text = text[: m_suffix.start()].strip()
+        if tok in {"-", "DR", "D", "C", "CA"}:
+            negative = True
+            type_hint = "CARGO"
+        elif tok in {"+", "CR", "H", "A", "AB"}:
+            type_hint = "ABONO"
+
+    # Prefijos de signo antes o después del símbolo de moneda: "- S/ 1,250.00" o "S/ -1,250.00"
     text = (
-        text.replace("S/", "")
+        text.replace("S/.", "")
+        .replace("S/", "")
         .replace("PEN", "")
+        .replace("US$", "")
         .replace("USD", "")
         .replace("$", "")
-        .replace(" ", "")
+        .strip()
     )
-    # Soporta formatos "1,234.56" y "1.234,56"
+    if text.startswith("-"):
+        negative = True
+        text = text[1:].strip()
+    elif text.startswith("+"):
+        text = text[1:].strip()
+
+    text = text.replace(" ", "")
+    if not text:
+        return None, None
+
     if "," in text and "." in text:
         if text.rfind(",") > text.rfind("."):
             text = text.replace(".", "").replace(",", ".")
@@ -130,7 +323,7 @@ def _parse_amount(value: Any) -> float | None:
             text = text.replace(",", "")
     elif "," in text:
         parts = text.split(",")
-        if len(parts[-1]) == 2:
+        if len(parts[-1]) == 2 and len(parts) == 2:
             text = text.replace(",", ".")
         else:
             text = text.replace(",", "")
@@ -138,8 +331,15 @@ def _parse_amount(value: Any) -> float | None:
     try:
         val = float(text)
     except ValueError:
-        return None
-    return -abs(val) if negative else val
+        return None, None
+
+    signed = -abs(val) if negative else val
+    return signed, type_hint
+
+
+def _parse_amount(value: Any) -> float | None:
+    val, _ = _parse_amount_with_hint(value)
+    return val
 
 
 def _parse_date_iso(value: Any) -> str | None:
@@ -149,16 +349,36 @@ def _parse_date_iso(value: Any) -> str | None:
         return value.strftime("%Y-%m-%d")
     if isinstance(value, date):
         return value.isoformat()
-
-    text = str(value).strip()
-    if not text or text.lower() in {"nan", "none", "null", "-"}:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not pd.isna(value):
+        serial = int(value)
+        if 30000 <= serial <= 60000:
+            return (date(1899, 12, 30) + timedelta(days=serial)).isoformat()
         return None
 
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%Y/%m/%d"):
+    text = clean_bank_text(value)
+    if not text or text.lower() in {"nan", "none", "null", "-", "--"}:
+        return None
+
+    first_token = text.split("T")[0].split()[0]
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%Y/%m/%d", "%d.%m.%Y"):
         try:
-            return datetime.strptime(text[:10], fmt).strftime("%Y-%m-%d")
+            return datetime.strptime(first_token, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
+
+    m_es = SPANISH_DATE_REGEX.match(text)
+    if m_es:
+        day_s, mon_s, year_s = m_es.group(1), m_es.group(2).lower(), m_es.group(3)
+        mon_clean = "".join(
+            ch for ch in unicodedata.normalize("NFKD", mon_s) if not unicodedata.combining(ch)
+        )
+        mon_num = SPANISH_MONTHS.get(mon_clean) or SPANISH_MONTHS.get(mon_clean[:3])
+        if mon_num:
+            yr = int(year_s) + 2000 if len(year_s) == 2 else int(year_s)
+            try:
+                return date(yr, int(mon_num), int(day_s)).isoformat()
+            except ValueError:
+                pass
 
     parsed = pd.to_datetime(text, dayfirst=True, errors="coerce")
     if pd.isna(parsed):
@@ -176,18 +396,59 @@ def _infer_medio_pago(descripcion: str, canal_hint: str = "", explicit: str = ""
         return "005"
     if "NIUBIZ" in combined or "VISANET" in combined or "POS" in combined:
         return "006"
-    if "DEPOSITO" in combined or "DEPÓSITO" in combined or "VENTANILLA" in combined:
+    if "DEPOSITO" in combined or "DEPÓSITO" in combined or "VENTANILLA" in combined or "EFECTIVO" in combined:
         return "001"
-    if (
-        "TRANSF" in combined
-        or "CCI" in combined
-        or "YAPE" in combined
-        or "PLIN" in combined
-        or "BANCA" in combined
-        or "DETRAC" in combined
-    ):
-        return "003"
     return "003"
+
+
+def _score_header_cells(norm_cells: list[str]) -> int:
+    non_empty = [c for c in norm_cells if c]
+    if len(non_empty) < 3:
+        return 0
+    has_date = any(c in DATE_HEADER_ALIASES for c in non_empty)
+    has_desc = any(c in DESC_HEADER_ALIASES for c in non_empty)
+    has_amt = any(c in ALL_AMOUNT_ALIASES for c in non_empty)
+    score = int(has_date) * 2 + int(has_desc) * 2 + int(has_amt) * 2
+    if has_date and has_desc and has_amt:
+        score += 4
+    return score
+
+
+def _detect_csv_delimiter(lines: list[str]) -> str:
+    """Elige el delimitador que mejor estructura la fila de encabezados reales tras la metadata."""
+    candidates = (",", ";", "\t", "|")
+    best_delim = ","
+    best_score = -1
+    best_cols = 0
+
+    probe = lines[:40]
+    for delim in candidates:
+        try:
+            parsed_rows = list(csv.reader(probe, delimiter=delim))
+        except csv.Error:
+            continue
+        max_row_score = 0
+        max_cols = 0
+        for row in parsed_rows:
+            if len(row) < 2:
+                continue
+            norm_cells = [_normalize_header(c) for c in row]
+            sc = _score_header_cells(norm_cells)
+            if sc > max_row_score:
+                max_row_score = sc
+                max_cols = len([c for c in norm_cells if c])
+        if (max_row_score, max_cols) > (best_score, best_cols):
+            best_score = max_row_score
+            best_cols = max_cols
+            best_delim = delim
+
+    if best_score > 0:
+        return best_delim
+
+    sample_block = "\n".join(probe)
+    counts = {d: sample_block.count(d) for d in candidates}
+    top_d, top_c = max(counts.items(), key=lambda kv: kv[1])
+    return top_d if top_c > 0 else ","
 
 
 def _read_raw_rows(
@@ -205,110 +466,99 @@ def _read_raw_rows(
         raw_bytes = bytes(source)
         eff_name = filename or "extracto.csv"
 
-    is_excel = eff_name.lower().endswith((".xlsx", ".xlsm", ".xls")) or raw_bytes[:4] == b"PK\x03\x04"
-    if is_excel:
-        if eff_name.lower().endswith(".xls") and raw_bytes[:4] != b"PK\x03\x04":
-            df_xls = pd.read_excel(io.BytesIO(raw_bytes), header=None)
-            rows = df_xls.fillna("").values.tolist()
-            return rows, eff_name
-        wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
-        ws = wb.active
-        rows = [list(r) for r in ws.iter_rows(values_only=True)]
-        wb.close()
-        return rows, eff_name
+    is_zip_xlsx = raw_bytes[:4] == b"PK\x03\x04"
+    is_ole_xls = raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    ext_lower = eff_name.lower()
 
+    if is_zip_xlsx or (ext_lower.endswith((".xlsx", ".xlsm")) and is_zip_xlsx):
+        wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+        # Escoge la primera hoja que tenga contenido tabular
+        chosen_rows: list[list[Any]] = []
+        for ws in wb.worksheets:
+            sheet_rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            if any(any(c is not None and str(c).strip() != "" for c in r) for r in sheet_rows):
+                chosen_rows = sheet_rows
+                break
+        wb.close()
+        return chosen_rows, eff_name
+
+    if is_ole_xls:
+        df_xls = pd.read_excel(io.BytesIO(raw_bytes), header=None)
+        return df_xls.fillna("").values.tolist(), eff_name
+
+    # Algunos bancos exportan texto/CSV con extensión .xls; lo leemos como texto delimitado
     text = _decode_bytes(raw_bytes)
-    lines = [ln for ln in text.splitlines() if ln.strip()]
+    lines = [
+        ln
+        for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if clean_bank_text(ln) != ""
+    ]
     if not lines:
         return [], eff_name
 
-    # Detecta delimitador en la línea más rica (encabezado de tabla)
-    sample_block = "\n".join(lines[:20])
-    if sample_block.count(";") >= sample_block.count(",") and sample_block.count(";") > 0:
-        delim = ";"
-    elif sample_block.count("|") > sample_block.count(","):
-        delim = "|"
-    else:
-        delim = ","
-
+    delim = _detect_csv_delimiter(lines)
     reader = csv.reader(lines, delimiter=delim)
     return [row for row in reader], eff_name
 
 
 def _locate_table_header(rows: list[list[Any]]) -> tuple[int, dict[str, int]]:
-    date_aliases = {
-        "fecha_operacion",
-        "fecha_de_operacion",
-        "f_operacion",
-        "fecha",
-        "fec_operacion",
-        "fecha_mov",
-        "fecha_proceso",
-    }
-    desc_aliases = {
-        "descripcion",
-        "descripcion_operacion",
-        "concepto",
-        "movimiento",
-        "detalle",
-        "glosa",
-        "descripcion_movimiento",
-    }
-    amount_aliases = {
-        "monto",
-        "importe",
-        "cargo",
-        "abono",
-        "cargos",
-        "abonos",
-        "debe",
-        "haber",
-        "cargo_debe",
-        "abono_haber",
-        "retiro",
-        "deposito",
-    }
-
+    """Localiza la cabecera de la tabla de movimientos saltando 4 a 8+ filas de metadata."""
     best_idx = 0
     best_score = -1
-    for idx, row in enumerate(rows[:25]):
+
+    for idx, row in enumerate(rows[:40]):
         norm_cells = [_normalize_header(c) for c in row]
-        has_date = any(c in date_aliases for c in norm_cells)
-        has_desc = any(c in desc_aliases for c in norm_cells)
-        has_amt = any(c in amount_aliases for c in norm_cells)
-        score = int(has_date) + int(has_desc) + int(has_amt)
-        if score > best_score:
-            best_score = score
+        sc = _score_header_cells(norm_cells)
+        if sc > best_score:
+            best_score = sc
             best_idx = idx
-        if score == 3:
+        if sc >= 10:
             break
 
     header_row = rows[best_idx]
     col_map: dict[str, int] = {}
     alias_map: dict[str, tuple[str, ...]] = {
-        "company_ruc": ("company_ruc", "ruc_empresa", "ruc_titular", "ruc"),
-        "banco": ("banco", "entidad_bancaria"),
-        "numero_cuenta": ("numero_cuenta", "nro_cuenta", "cuenta"),
-        "fecha_operacion": tuple(date_aliases),
+        "company_ruc": ("company_ruc", "ruc_empresa", "ruc_titular", "ruc_cliente", "ruc"),
+        "banco": ("banco", "entidad_bancaria", "entidad"),
+        "numero_cuenta": ("numero_cuenta", "nro_cuenta", "no_cuenta", "n_cuenta", "cuenta"),
+        "fecha_operacion": tuple(DATE_HEADER_ALIASES),
         "numero_operacion": (
             "numero_operacion",
+            "numero_de_operacion",
             "nro_operacion",
             "nro_de_operacion",
+            "no_operacion",
+            "no_de_operacion",
             "n_operacion",
+            "n_de_operacion",
+            "num_operacion",
+            "num_de_operacion",
+            "operacion_hora",
             "codigo_operacion",
+            "cod_operacion",
             "operacion",
             "referencia",
             "nro_doc",
+            "nro_documento",
+            "utc",
         ),
-        "descripcion": tuple(desc_aliases),
-        "ruc_contraparte": ("ruc_contraparte", "ruc_proveedor", "ruc_tercero"),
-        "moneda": ("moneda", "divisa"),
-        "tipo_movimiento": ("tipo_movimiento", "tipo_mov", "tipo", "naturaleza"),
-        "monto": ("monto", "importe", "importe_movimiento", "valor"),
-        "cargo": ("cargo", "cargos", "debe", "cargo_debe", "retiro", "debito"),
-        "abono": ("abono", "abonos", "haber", "abono_haber", "deposito", "credito"),
+        "descripcion": tuple(DESC_HEADER_ALIASES),
+        "ruc_contraparte": ("ruc_contraparte", "ruc_proveedor", "ruc_tercero", "doc_beneficiario"),
+        "moneda": ("moneda", "divisa", "cod_moneda"),
+        "tipo_movimiento": (
+            "tipo_movimiento",
+            "tipo_de_movimiento",
+            "tipo_mov",
+            "tipo",
+            "naturaleza",
+            "signo",
+            "ind_cargo_abono",
+        ),
+        "monto": tuple(AMOUNT_SINGLE_ALIASES),
+        "cargo": tuple(CARGO_HEADER_ALIASES),
+        "abono": tuple(ABONO_HEADER_ALIASES),
         "medio_pago": ("medio_pago", "cod_medio_pago"),
-        "canal": ("canal", "sucursal_agencia", "sucursal", "agencia"),
+        "canal": ("canal", "sucursal_agencia", "sucursal", "agencia", "oficina", "tienda"),
     }
 
     for col_idx, raw_col in enumerate(header_row):
@@ -321,6 +571,18 @@ def _locate_table_header(rows: list[list[Any]]) -> tuple[int, dict[str, int]]:
                 break
 
     return best_idx, col_map
+
+
+def _extract_account_from_preamble(preamble_text: str) -> str | None:
+    m_cta = ACCOUNT_LABEL_REGEX.search(preamble_text)
+    if m_cta:
+        candidate = re.sub(r"\s+", "", m_cta.group(1)).strip("-")
+        if sum(ch.isdigit() for ch in candidate) >= 7:
+            return candidate
+    m_pat = BANK_ACCOUNT_PATTERN_FALLBACK.search(preamble_text)
+    if m_pat:
+        return m_pat.group(0).strip()
+    return None
 
 
 def parse_bank_statement(
@@ -338,35 +600,37 @@ def parse_bank_statement(
         return pd.DataFrame(columns=BANK_CANONICAL_COLUMNS)
 
     header_idx, col_map = _locate_table_header(raw_rows)
-    preamble_text = "\n".join(
-        " ".join(str(cell) for cell in row if cell is not None)
+    preamble_lines = [
+        " ".join(clean_bank_text(c) for c in row if c is not None and clean_bank_text(c) != "")
         for row in raw_rows[: header_idx + 1]
+    ]
+    preamble_text = "\n".join(ln for ln in preamble_lines if ln)
+    header_raw_text = " ".join(
+        clean_bank_text(c) for c in raw_rows[header_idx] if c is not None
     )
 
-    # Metadatos por defecto desde preámbulo o nombre de archivo
     detected_bank = (
-        banco
+        clean_bank_text(banco)
         or _detect_bank_from_text(preamble_text)
         or _detect_bank_from_text(eff_name)
         or "BCP"
     ).upper()
     detected_moneda = (
-        moneda
+        clean_bank_text(moneda)
         or _detect_currency_from_text(preamble_text)
+        or _detect_currency_from_text(header_raw_text)
         or "PEN"
     ).upper()
 
-    detected_ruc = company_ruc
+    detected_ruc = clean_bank_text(company_ruc) or None
     if not detected_ruc:
         m_ruc = RUC_REGEX.search(preamble_text)
         if m_ruc:
             detected_ruc = m_ruc.group(1)
 
-    detected_cuenta = numero_cuenta
+    detected_cuenta = clean_bank_text(numero_cuenta) or None
     if not detected_cuenta:
-        m_cta = ACCOUNT_REGEX.search(preamble_text)
-        if m_cta:
-            detected_cuenta = m_cta.group(1).strip()
+        detected_cuenta = _extract_account_from_preamble(preamble_text)
 
     def cell(row: list[Any], key: str) -> Any:
         idx = col_map.get(key)
@@ -376,76 +640,119 @@ def parse_bank_statement(
 
     records: list[dict[str, Any]] = []
     for row_num, row in enumerate(raw_rows[header_idx + 1 :], start=1):
-        if not any(c is not None and str(c).strip() != "" for c in row):
+        if not any(c is not None and clean_bank_text(c) != "" for c in row):
             continue
 
         fecha_op = _parse_date_iso(cell(row, "fecha_operacion"))
         if fecha_op is None:
             continue
 
-        desc_raw = str(cell(row, "descripcion") or "").strip()
+        desc_raw = clean_bank_text(cell(row, "descripcion"))
         if not desc_raw:
             continue
-        if any(kw in desc_raw.upper() for kw in SUMMARY_SKIP_KEYWORDS):
+        desc_up = desc_raw.upper()
+        if any(kw in desc_up for kw in SUMMARY_SKIP_KEYWORDS):
             continue
 
-        row_tipo = str(cell(row, "tipo_movimiento") or "").strip().upper()
-        cargo_val = _parse_amount(cell(row, "cargo"))
-        abono_val = _parse_amount(cell(row, "abono"))
-        monto_val = _parse_amount(cell(row, "monto"))
+        row_tipo = clean_bank_text(cell(row, "tipo_movimiento")).upper()
+        cargo_val, _ = _parse_amount_with_hint(cell(row, "cargo"))
+        abono_val, _ = _parse_amount_with_hint(cell(row, "abono"))
+        monto_val, monto_hint = _parse_amount_with_hint(cell(row, "monto"))
 
         tipo_movimiento: str
         monto_abs: float
 
-        if cargo_val is not None and abs(cargo_val) > 0:
+        has_cargo = cargo_val is not None and abs(cargo_val) > 0
+        has_abono = abono_val is not None and abs(abono_val) > 0
+
+        if has_cargo and not has_abono:
             tipo_movimiento = "CARGO"
             monto_abs = round(abs(cargo_val), 2)
-        elif abono_val is not None and abs(abono_val) > 0:
+        elif has_abono and not has_cargo:
             tipo_movimiento = "ABONO"
             monto_abs = round(abs(abono_val), 2)
-        elif monto_val is not None and abs(monto_val) > 0:
-            if row_tipo in {"CARGO", "DEBITO", "DÉBITO", "RETIRO", "SALIDA", "DR"}:
+        elif has_cargo and has_abono:
+            # Si una columna vale > 0 y la otra no, o toma la mayor magnitud
+            if abs(cargo_val) >= abs(abono_val):
                 tipo_movimiento = "CARGO"
-            elif row_tipo in {"ABONO", "CREDITO", "CRÉDITO", "DEPOSITO", "DEPÓSITO", "INGRESO", "CR"}:
+                monto_abs = round(abs(cargo_val), 2)
+            else:
                 tipo_movimiento = "ABONO"
+                monto_abs = round(abs(abono_val), 2)
+        elif monto_val is not None and abs(monto_val) > 0:
+            if row_tipo in {
+                "CARGO",
+                "C",
+                "D",
+                "DEBE",
+                "DEBITO",
+                "DÉBITO",
+                "RETIRO",
+                "SALIDA",
+                "DR",
+                "-",
+            }:
+                tipo_movimiento = "CARGO"
+            elif row_tipo in {
+                "ABONO",
+                "A",
+                "H",
+                "HABER",
+                "CREDITO",
+                "CRÉDITO",
+                "DEPOSITO",
+                "DEPÓSITO",
+                "INGRESO",
+                "CR",
+                "+",
+            }:
+                tipo_movimiento = "ABONO"
+            elif monto_hint in {"CARGO", "ABONO"}:
+                tipo_movimiento = monto_hint
             else:
                 tipo_movimiento = "CARGO" if monto_val < 0 else "ABONO"
             monto_abs = round(abs(monto_val), 2)
         else:
             continue
 
-        row_ruc = str(cell(row, "company_ruc") or detected_ruc or "").strip()
+        row_ruc = clean_bank_text(cell(row, "company_ruc") or detected_ruc)
+        if row_ruc.endswith(".0") and row_ruc[:-2].isdigit():
+            row_ruc = row_ruc[:-2]
         if not row_ruc:
             raise ValueError(
                 "No se pudo determinar company_ruc en el extracto bancario. "
                 "Indica company_ruc en el archivo o parámetro."
             )
 
-        row_banco = str(cell(row, "banco") or detected_bank).strip().upper()
-        row_cuenta = str(
+        row_banco = clean_bank_text(cell(row, "banco") or detected_bank).upper()
+        row_cuenta = clean_bank_text(
             cell(row, "numero_cuenta")
             or detected_cuenta
             or DEFAULT_BANK_ACCOUNTS.get(row_banco, "000-0000000")
-        ).strip()
-        row_moneda = str(cell(row, "moneda") or detected_moneda).strip().upper()
-        if row_moneda in {"SOLES", "S/"}:
+        )
+        row_moneda = clean_bank_text(cell(row, "moneda") or detected_moneda).upper()
+        if row_moneda in {"SOLES", "S/", "S/.", "MN"}:
             row_moneda = "PEN"
-        elif row_moneda in {"DOLARES", "DÓLARES", "US$"}:
+        elif row_moneda in {"DOLARES", "DÓLARES", "US$", "ME"}:
             row_moneda = "USD"
 
-        nro_op = str(cell(row, "numero_operacion") or "").strip()
+        nro_op = clean_bank_text(cell(row, "numero_operacion"))
+        if nro_op.endswith(".0") and nro_op[:-2].isdigit():
+            nro_op = nro_op[:-2]
         if not nro_op:
             nro_op = f"OP-{row_banco[:3]}-{fecha_op.replace('-', '')}-{row_num:04d}"
 
-        ruc_cp_raw = str(cell(row, "ruc_contraparte") or "").strip()
+        ruc_cp_raw = clean_bank_text(cell(row, "ruc_contraparte"))
+        if ruc_cp_raw.endswith(".0") and ruc_cp_raw[:-2].isdigit():
+            ruc_cp_raw = ruc_cp_raw[:-2]
         if not ruc_cp_raw:
             m_cp = RUC_REGEX.search(desc_raw)
             if m_cp and m_cp.group(1) != row_ruc:
                 ruc_cp_raw = m_cp.group(1)
-        ruc_contraparte = ruc_cp_raw or None
+        ruc_contraparte = ruc_cp_raw if RUC_REGEX.fullmatch(ruc_cp_raw) else None
 
-        canal_hint = str(cell(row, "canal") or "").strip()
-        explicit_mp = str(cell(row, "medio_pago") or "").strip()
+        canal_hint = clean_bank_text(cell(row, "canal"))
+        explicit_mp = clean_bank_text(cell(row, "medio_pago"))
         medio_pago = _infer_medio_pago(desc_raw, canal_hint=canal_hint, explicit=explicit_mp)
 
         records.append(

@@ -1,17 +1,27 @@
 """API REST FastAPI para Copiloto Contable PE.
 
-Expone endpoints de producción para ingesta y procesamiento contable:
+Expone endpoints de producción para ingesta, revisión humana (Human-in-the-Loop),
+reentrenamiento PCGE y exportación CONCAR:
+- ``GET /``: sirve ``src/web/index.html`` mediante ``FileResponse``.
 - ``GET /health``: estado del servicio, SQLite y artefactos ML.
+- ``GET /companies``: empresas registradas y periodos disponibles en SIRE.
 - ``GET /dashboard/{company_ruc}/{periodo}``: métricas de clasificación PCGE,
   conciliación bancaria y alertas tributarias/ML del periodo.
-- ``POST /process/sire``: ingesta propuesta RCE (.txt/.zip) + XML UBL 2.1,
-  clasifica con ``PCGEClassifier``, audita con ``TaxRiskAuditor`` y exporta CONCAR.
-- ``POST /process/bank``: ingesta extracto CSV/Excel (BCP, BBVA, Interbank),
-  ejecuta ``BankReconciler`` (Motor A + Motor B) y devuelve partidas conciliadas.
+- ``GET /purchases/{company_ruc}/{periodo}``: listado de compras con filtro
+  opcional ``?estado=revisar|auto|validado``.
+- ``PATCH /purchases/{purchase_id}/validate``: validación contable humana de
+  cuenta PCGE y recálculo automático de cuenta destino.
+- ``POST /model/retrain``: reentrenamiento de ``PCGEClassifier`` priorizando
+  registros ``auto`` / ``validado`` + base histórica y recarga en memoria.
+- ``GET /export/concar/{company_ruc}/{periodo}``: descarga directa del Excel
+  CONCAR actualizado mediante ``FileResponse``.
+- ``GET /alerts/{company_ruc}/{periodo}``: alertas de ``risk_alerts`` del periodo.
+- ``POST /process/sire`` y ``POST /process/bank``: ingesta y procesamiento ML.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 import io
 import os
 from pathlib import Path
@@ -19,11 +29,16 @@ import sqlite3
 from typing import Any
 import zipfile
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 import pandas as pd
+from pydantic import BaseModel, Field
+from sklearn.metrics import accuracy_score
 
 from src.core.database import (
     DEFAULT_DB_PATH,
+    PROJECT_ROOT,
     connection_scope,
     ensure_pos_sales_table,
     ensure_sire_prediction_columns,
@@ -43,17 +58,52 @@ from src.ml.auditor.model import (
 from src.ml.classifier.model import (
     DEFAULT_MODEL_PATH as DEFAULT_CLASSIFIER_PATH,
     PCGEClassifier,
+    map_pcge_destino,
 )
 from src.ml.reconciler.model import (
     DEFAULT_MODEL_PATH as DEFAULT_RECONCILER_PATH,
     BankReconciler,
 )
 
+DEFAULT_WEB_INDEX_PATH = PROJECT_ROOT / "src" / "web" / "index.html"
+VALID_ESTADO_FILTERS = {"revisar", "auto", "validado"}
+CONCAR_XLSX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
+
+PLACEHOLDER_INDEX_HTML = """<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copiloto Contable PE</title>
+</head>
+<body>
+  <h1>Copiloto Contable PE</h1>
+  <p>Interfaz web placeholder. Consulta <a href="/docs">/docs</a> o <a href="/health">/health</a>.</p>
+</body>
+</html>
+"""
+
 app = FastAPI(
     title="Copiloto Contable PE API",
-    description="API modular de clasificación PCGE, conciliación bancaria y auditoría SUNAT.",
-    version="1.0.0",
+    description="API modular de clasificación PCGE, revisión humana, conciliación bancaria y auditoría SUNAT.",
+    version="1.1.0",
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ValidatePurchaseRequest(BaseModel):
+    """Payload JSON para validación humana de cuenta contable PCGE."""
+
+    cuenta_gasto: str = Field(..., min_length=2, max_length=20)
 
 
 def _resolve_db_path() -> Path:
@@ -74,6 +124,11 @@ def _resolve_exports_dir() -> Path:
     return Path(state_dir) if state_dir is not None else DEFAULT_EXPORTS_DIR
 
 
+def _resolve_web_index_path() -> Path:
+    state_path = getattr(app.state, "web_index_path", None)
+    return Path(state_path) if state_path is not None else DEFAULT_WEB_INDEX_PATH
+
+
 def _ensure_initialized_db(db_path: Path) -> None:
     if not db_path.exists():
         init_db(db_path, reset=False)
@@ -83,12 +138,29 @@ def _ensure_initialized_db(db_path: Path) -> None:
         ensure_pos_sales_table(conn)
 
 
+def _get_classifier_cache() -> dict[str, PCGEClassifier]:
+    cache = getattr(app.state, "classifier_cache", None)
+    if cache is None:
+        cache = {}
+        app.state.classifier_cache = cache
+    return cache
+
+
 def _load_or_train_classifier(
     conn: sqlite3.Connection,
     model_path: Path,
+    *,
+    force_reload: bool = False,
 ) -> PCGEClassifier:
+    cache = _get_classifier_cache()
+    cache_key = str(model_path.resolve())
+    if not force_reload and cache_key in cache:
+        return cache[cache_key]
+
     if model_path.exists():
-        return PCGEClassifier.load(model_path)
+        clf = PCGEClassifier.load(model_path)
+        cache[cache_key] = clf
+        return clf
 
     train_df = pd.read_sql(
         """
@@ -107,6 +179,7 @@ def _load_or_train_classifier(
     clf = PCGEClassifier()
     clf.train(train_df, target_col="cuenta_gasto_final")
     clf.save(model_path)
+    cache[cache_key] = clf
     return clf
 
 
@@ -161,6 +234,56 @@ def _extract_xml_bytes(upload: UploadFile, content: bytes) -> list[bytes]:
     return [content] if content.strip() else []
 
 
+def _format_purchase_row(row: sqlite3.Row) -> dict[str, Any]:
+    conf = row["confianza"]
+    return {
+        "id": int(row["id"]),
+        "fecha_emision": row["fecha_emision"],
+        "tipo_cp": row["tipo_cp"],
+        "serie": row["serie"],
+        "numero": row["numero"],
+        "ruc_proveedor": row["ruc_proveedor"],
+        "razon_social_proveedor": row["razon_social_proveedor"],
+        "glosa_items": row["glosa_items"],
+        "moneda": row["moneda"],
+        "base_imponible": round(float(row["base_imponible"] or 0.0), 2),
+        "igv": round(float(row["igv"] or 0.0), 2),
+        "total_cp": round(float(row["total_cp"] or 0.0), 2),
+        "cuenta_gasto_pred": row["cuenta_gasto_pred"],
+        "cuenta_destino_pred": row["cuenta_destino_pred"],
+        "cuenta_gasto_final": row["cuenta_gasto_final"],
+        "confianza": round(float(conf), 6) if conf is not None else None,
+        "estado_revision": row["estado_revision"],
+        "estado_conciliacion": row["estado_conciliacion"],
+    }
+
+
+def _assert_company_exists(conn: sqlite3.Connection, company_ruc: str) -> sqlite3.Row:
+    company = conn.execute(
+        "SELECT company_ruc, razon_social, rubro, regimen_tributario FROM companies WHERE company_ruc = ?",
+        (company_ruc,),
+    ).fetchone()
+    if company is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No existe empresa registrada con RUC {company_ruc}.",
+        )
+    return company
+
+
+# ----------------------------------------------------------------------
+# 1. Frontend Web + Salud + Empresas/Periodos
+# ----------------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+def serve_web_index() -> FileResponse:
+    """Sirve ``src/web/index.html`` (crea un placeholder mínimo si aún no existe)."""
+    index_path = _resolve_web_index_path()
+    if not index_path.exists():
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(PLACEHOLDER_INDEX_HTML, encoding="utf-8")
+    return FileResponse(path=index_path, media_type="text/html")
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     """Verifica conectividad SQLite y disponibilidad de modelos entrenados."""
@@ -183,18 +306,79 @@ def health() -> dict[str, Any]:
             )
         }
 
+    cache = _get_classifier_cache()
     return {
         "status": "ok",
         "database": str(db_path),
         "counts": counts,
         "models": {
             "pcge_classifier": clf_path.exists(),
+            "pcge_classifier_in_memory": str(clf_path.resolve()) in cache,
             "bank_reconciler": rec_path.exists(),
             "tax_auditor": aud_path.exists(),
         },
     }
 
 
+@app.get("/companies")
+def list_companies() -> dict[str, Any]:
+    """Devuelve empresas registradas junto con los periodos distintos disponibles."""
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+
+    with connection_scope(db_path) as conn:
+        company_rows = conn.execute(
+            """
+            SELECT company_ruc, razon_social, rubro
+            FROM companies
+            ORDER BY company_ruc
+            """
+        ).fetchall()
+        global_periodos = [
+            str(r["periodo"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT periodo
+                FROM sire_purchases
+                WHERE periodo IS NOT NULL AND TRIM(periodo) != ''
+                ORDER BY periodo
+                """
+            ).fetchall()
+        ]
+        company_period_rows = conn.execute(
+            """
+            SELECT DISTINCT company_ruc, periodo
+            FROM sire_purchases
+            WHERE periodo IS NOT NULL AND TRIM(periodo) != ''
+            ORDER BY company_ruc, periodo
+            """
+        ).fetchall()
+
+    periodos_by_company: dict[str, list[str]] = {}
+    for row in company_period_rows:
+        periodos_by_company.setdefault(str(row["company_ruc"]), []).append(
+            str(row["periodo"])
+        )
+
+    companies = [
+        {
+            "company_ruc": str(r["company_ruc"]),
+            "razon_social": str(r["razon_social"]),
+            "rubro": str(r["rubro"]),
+            "periodos": periodos_by_company.get(str(r["company_ruc"]), []),
+        }
+        for r in company_rows
+    ]
+
+    return {
+        "companies": companies,
+        "periodos": global_periodos,
+    }
+
+
+# ----------------------------------------------------------------------
+# 2. Dashboard, Compras, Validación HITL y Alertas
+# ----------------------------------------------------------------------
 @app.get("/dashboard/{company_ruc}/{periodo}")
 def dashboard(company_ruc: str, periodo: str) -> dict[str, Any]:
     """Devuelve métricas de clasificación, conciliación y riesgo por empresa y periodo."""
@@ -202,15 +386,7 @@ def dashboard(company_ruc: str, periodo: str) -> dict[str, Any]:
     _ensure_initialized_db(db_path)
 
     with connection_scope(db_path) as conn:
-        company = conn.execute(
-            "SELECT company_ruc, razon_social, rubro, regimen_tributario FROM companies WHERE company_ruc = ?",
-            (company_ruc,),
-        ).fetchone()
-        if company is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No existe empresa registrada con RUC {company_ruc}.",
-            )
+        company = _assert_company_exists(conn, company_ruc)
 
         sire_rows = conn.execute(
             """
@@ -354,6 +530,365 @@ def dashboard(company_ruc: str, periodo: str) -> dict[str, Any]:
     }
 
 
+@app.get("/purchases/{company_ruc}/{periodo}")
+def list_purchases(
+    company_ruc: str,
+    periodo: str,
+    estado: str | None = Query(
+        default=None,
+        description="Filtro opcional de estado_revision: revisar, auto o validado.",
+    ),
+) -> dict[str, Any]:
+    """Devuelve las compras del periodo con filtro opcional por ``estado_revision``."""
+    estado_norm: str | None = None
+    if estado is not None and estado.strip() != "":
+        estado_norm = estado.strip().lower()
+        if estado_norm not in VALID_ESTADO_FILTERS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Valor inválido para estado='{estado}'. "
+                    f"Usa uno de: {', '.join(sorted(VALID_ESTADO_FILTERS))}."
+                ),
+            )
+
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+
+    with connection_scope(db_path) as conn:
+        _assert_company_exists(conn, company_ruc)
+        query = """
+            SELECT
+                id,
+                fecha_emision,
+                tipo_cp,
+                serie,
+                numero,
+                ruc_proveedor,
+                razon_social_proveedor,
+                glosa_items,
+                moneda,
+                base_imponible,
+                igv,
+                total_cp,
+                COALESCE(cuenta_gasto_pred, cuenta_gasto_sugerida) AS cuenta_gasto_pred,
+                cuenta_destino_pred,
+                cuenta_gasto_final,
+                COALESCE(confianza, confianza_modelo) AS confianza,
+                estado_revision,
+                estado_conciliacion
+            FROM sire_purchases
+            WHERE company_ruc = ?
+              AND periodo = ?
+        """
+        params: list[Any] = [company_ruc, periodo]
+        if estado_norm is not None:
+            query += " AND LOWER(COALESCE(estado_revision, '')) = ?"
+            params.append(estado_norm)
+        query += " ORDER BY fecha_emision, id"
+
+        rows = conn.execute(query, params).fetchall()
+
+    purchases = [_format_purchase_row(r) for r in rows]
+    return {
+        "company_ruc": company_ruc,
+        "periodo": periodo,
+        "estado": estado_norm,
+        "total": len(purchases),
+        "purchases": purchases,
+    }
+
+
+@app.patch("/purchases/{purchase_id}/validate")
+def validate_purchase(
+    purchase_id: int,
+    payload: ValidatePurchaseRequest,
+) -> dict[str, Any]:
+    """Valida manualmente la cuenta PCGE de una compra y recalcula su cuenta destino."""
+    cuenta_gasto = payload.cuenta_gasto.strip()
+    if not cuenta_gasto:
+        raise HTTPException(
+            status_code=400, detail="El campo cuenta_gasto no puede estar vacío."
+        )
+
+    destino = map_pcge_destino(cuenta_gasto)
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+
+    with connection_scope(db_path) as conn:
+        exists = conn.execute(
+            "SELECT id FROM sire_purchases WHERE id = ?",
+            (purchase_id,),
+        ).fetchone()
+        if exists is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No existe compra SIRE con id={purchase_id}.",
+            )
+
+        conn.execute(
+            """
+            UPDATE sire_purchases
+            SET cuenta_gasto_final = ?,
+                cuenta_gasto_pred = ?,
+                cuenta_gasto_sugerida = ?,
+                cuenta_destino_pred = ?,
+                estado_revision = 'validado'
+            WHERE id = ?
+            """,
+            (
+                cuenta_gasto,
+                cuenta_gasto,
+                cuenta_gasto,
+                destino.cuenta_destino,
+                purchase_id,
+            ),
+        )
+
+        updated = conn.execute(
+            """
+            SELECT
+                id,
+                company_ruc,
+                periodo,
+                fecha_emision,
+                tipo_cp,
+                serie,
+                numero,
+                ruc_proveedor,
+                razon_social_proveedor,
+                glosa_items,
+                moneda,
+                base_imponible,
+                igv,
+                total_cp,
+                COALESCE(cuenta_gasto_pred, cuenta_gasto_sugerida) AS cuenta_gasto_pred,
+                cuenta_destino_pred,
+                cuenta_gasto_final,
+                COALESCE(confianza, confianza_modelo) AS confianza,
+                estado_revision,
+                estado_conciliacion
+            FROM sire_purchases
+            WHERE id = ?
+            """,
+            (purchase_id,),
+        ).fetchone()
+
+    assert updated is not None
+    result = _format_purchase_row(updated)
+    result["company_ruc"] = str(updated["company_ruc"])
+    result["periodo"] = str(updated["periodo"])
+    result["cuenta_contrapartida_destino"] = destino.cuenta_contrapartida
+    return result
+
+
+@app.get("/alerts/{company_ruc}/{periodo}")
+def list_alerts(company_ruc: str, periodo: str) -> dict[str, Any]:
+    """Devuelve las alertas de ``risk_alerts`` para la empresa y periodo indicados."""
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+
+    with connection_scope(db_path) as conn:
+        _assert_company_exists(conn, company_ruc)
+        rows = conn.execute(
+            """
+            SELECT
+                ra.id,
+                ra.company_ruc,
+                ra.sire_purchase_id,
+                ra.bank_transaction_id,
+                ra.alert_type,
+                ra.severity,
+                ra.score,
+                ra.description,
+                ra.status,
+                ra.created_at,
+                sp.periodo,
+                sp.fecha_emision,
+                sp.tipo_cp,
+                sp.serie,
+                sp.numero,
+                sp.ruc_proveedor,
+                sp.razon_social_proveedor,
+                sp.moneda,
+                sp.total_cp
+            FROM risk_alerts ra
+            JOIN sire_purchases sp ON sp.id = ra.sire_purchase_id
+            WHERE ra.company_ruc = ?
+              AND sp.periodo = ?
+            ORDER BY
+                CASE ra.severity WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END,
+                ra.score DESC,
+                ra.id
+            """,
+            (company_ruc, periodo),
+        ).fetchall()
+
+    por_severidad = {"ALTA": 0, "MEDIA": 0, "BAJA": 0}
+    por_tipo: dict[str, int] = {}
+    alertas: list[dict[str, Any]] = []
+    for r in rows:
+        sev = str(r["severity"])
+        atype = str(r["alert_type"])
+        por_severidad[sev] = por_severidad.get(sev, 0) + 1
+        por_tipo[atype] = por_tipo.get(atype, 0) + 1
+        alertas.append(
+            {
+                "id": int(r["id"]),
+                "company_ruc": str(r["company_ruc"]),
+                "sire_purchase_id": int(r["sire_purchase_id"]),
+                "bank_transaction_id": (
+                    int(r["bank_transaction_id"])
+                    if r["bank_transaction_id"] is not None
+                    else None
+                ),
+                "periodo": str(r["periodo"]),
+                "fecha_emision": str(r["fecha_emision"]),
+                "comprobante": f"{r['serie']}-{r['numero']}",
+                "ruc_proveedor": str(r["ruc_proveedor"]),
+                "razon_social_proveedor": str(r["razon_social_proveedor"]),
+                "moneda": str(r["moneda"]),
+                "total_cp": round(float(r["total_cp"] or 0.0), 2),
+                "alert_type": atype,
+                "severity": sev,
+                "score": round(float(r["score"] or 0.0), 4),
+                "description": str(r["description"]),
+                "status": str(r["status"]),
+                "created_at": str(r["created_at"]),
+            }
+        )
+
+    return {
+        "company_ruc": company_ruc,
+        "periodo": periodo,
+        "total_alertas": len(alertas),
+        "por_severidad": por_severidad,
+        "por_tipo": por_tipo,
+        "alertas": alertas,
+    }
+
+
+# ----------------------------------------------------------------------
+# 3. Reentrenamiento PCGE y Descarga directa CONCAR
+# ----------------------------------------------------------------------
+@app.post("/model/retrain")
+def retrain_classifier() -> dict[str, Any]:
+    """Reentrena PCGEClassifier con validados, auto y base histórica, y recarga en memoria."""
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+    clf_path = _resolve_model_path("classifier_model_path", DEFAULT_CLASSIFIER_PATH)
+
+    with connection_scope(db_path) as conn:
+        df = pd.read_sql(
+            """
+            SELECT
+                sp.*,
+                c.rubro
+            FROM sire_purchases sp
+            JOIN companies c ON c.company_ruc = sp.company_ruc
+            WHERE LOWER(COALESCE(sp.estado_revision, '')) IN ('validado', 'auto')
+               OR (sp.estado_revision IS NULL AND sp.cuenta_gasto_final IS NOT NULL)
+            ORDER BY
+                CASE LOWER(COALESCE(sp.estado_revision, ''))
+                    WHEN 'validado' THEN 0
+                    WHEN 'auto' THEN 1
+                    ELSE 2
+                END,
+                sp.fecha_emision,
+                sp.id
+            """,
+            conn,
+        )
+
+    if df.empty:
+        raise HTTPException(
+            status_code=400,
+            detail="No hay compras etiquetadas/validadas suficientes para reentrenar PCGEClassifier.",
+        )
+
+    estado_lower = df["estado_revision"].fillna("").astype(str).str.lower()
+    cuenta_pred_fallback = df["cuenta_gasto_pred"].fillna(df["cuenta_gasto_sugerida"])
+
+    # Prioridad de etiqueta: validado -> cuenta_gasto_final; auto -> final o pred; histórico -> final
+    df["target_cuenta"] = df["cuenta_gasto_final"].where(
+        df["cuenta_gasto_final"].notna() & (df["cuenta_gasto_final"].astype(str).str.strip() != ""),
+        cuenta_pred_fallback,
+    )
+    # Para registros 'validado', forzamos siempre cuenta_gasto_final
+    mask_val = estado_lower == "validado"
+    df.loc[mask_val, "target_cuenta"] = df.loc[mask_val, "cuenta_gasto_final"]
+
+    train_df = df[
+        df["target_cuenta"].notna()
+        & (df["target_cuenta"].astype(str).str.strip() != "")
+    ].copy()
+    if train_df.empty or train_df["target_cuenta"].astype(str).nunique() < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Se requieren al menos 2 cuentas PCGE distintas para entrenar el clasificador.",
+        )
+
+    classifier = PCGEClassifier()
+    classifier.train(train_df, target_col="target_cuenta")
+    saved_path = classifier.save(clf_path)
+
+    # Recarga explícita desde disco en la caché en memoria de la API
+    reloaded = PCGEClassifier.load(saved_path)
+    cache = _get_classifier_cache()
+    cache[str(saved_path.resolve())] = reloaded
+
+    preds_train = reloaded.predict_with_confidence(train_df)
+    acc_train = float(
+        accuracy_score(
+            train_df["target_cuenta"].astype(str),
+            preds_train["cuenta_gasto_pred"].astype(str),
+        )
+    )
+    updated_at = datetime.now().isoformat(timespec="seconds")
+
+    train_estados = train_df["estado_revision"].fillna("").astype(str).str.lower()
+    return {
+        "status": "ok",
+        "total_entrenados": int(len(train_df)),
+        "accuracy_train": round(acc_train, 6),
+        "fecha_actualizacion": updated_at,
+        "model_path": str(saved_path),
+        "desglose": {
+            "validados": int((train_estados == "validado").sum()),
+            "auto": int((train_estados == "auto").sum()),
+            "base_historica": int((train_estados == "").sum()),
+        },
+    }
+
+
+@app.get("/export/concar/{company_ruc}/{periodo}")
+def download_concar_export(company_ruc: str, periodo: str) -> FileResponse:
+    """Genera al vuelo el Excel CONCAR actualizado ('auto' + 'validado') y lo descarga."""
+    db_path = _resolve_db_path()
+    _ensure_initialized_db(db_path)
+
+    with connection_scope(db_path) as conn:
+        _assert_company_exists(conn, company_ruc)
+
+    exports_dir = _resolve_exports_dir()
+    out_file = exports_dir / f"concar_compras_{company_ruc}_{periodo}.xlsx"
+    summary = export_concar_compras(
+        company_ruc=company_ruc,
+        periodo=periodo,
+        db_path=db_path,
+        output_path=out_file,
+    )
+    excel_path = Path(summary["excel_path"])
+    return FileResponse(
+        path=excel_path,
+        media_type=CONCAR_XLSX_MEDIA_TYPE,
+        filename=excel_path.name,
+    )
+
+
+# ----------------------------------------------------------------------
+# 4. Ingesta y procesamiento SIRE / Extracto Bancario
+# ----------------------------------------------------------------------
 @app.post("/process/sire")
 async def process_sire(
     sire_file: UploadFile = File(...),

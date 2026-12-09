@@ -1,9 +1,16 @@
-"""Ingesta real de Propuesta RCE del SIRE (.txt/.zip) y XML UBL 2.1 de SUNAT.
+"""Ingesta real endurecida de Propuesta RCE del SIRE (.txt/.zip) y XML UBL 2.1 de SUNAT.
 
-Convierte archivos reales peruanos al esquema exacto de ``sire_purchases`` en
-``src/core/database.py`` y enriquece ``glosa_items`` con las descripciones de
-línea (``<cbc:Description>``) extraídas mediante ``lxml`` de comprobantes
-electrónicos XML UBL 2.1 (``Invoice`` / ``CreditNote`` / ``DebitNote``).
+Soporta escenarios reales peruanos:
+- Detección automática de codificación (``utf-8-sig``, ``utf-8``, ``cp1252`` / ``latin-1``,
+  ``utf-16``) en archivos ``.txt`` o ``.zip`` del RCE SIRE de SUNAT.
+- Ambos formatos habituales de exportación SIRE: Anexo 11 completo de SUNAT (38–41
+  columnas separadas por ``|``, con o sin encabezado, incluyendo palote final) y
+  variantes simplificadas, ignorando líneas en blanco/resúmenes y validando RUCs de 11 dígitos.
+- Notas de Crédito (``tipo_cp == '07'``) y Notas de Débito (``'08'``), conservando y
+  normalizando signos negativos en notas de crédito para su inversión Debe/Haber en CONCAR.
+- Comprobantes XML UBL 2.1 (``Invoice``, ``CreditNote``, ``DebitNote``) con ``lxml``,
+  extrayendo ``<cbc:Description>`` por línea y ``<cbc:Note>`` de cabecera, tolerando
+  XMLs sin ítems detallados.
 """
 
 from __future__ import annotations
@@ -24,11 +31,37 @@ import pandas as pd
 from src.core.database import upsert_company
 
 UBL_NAMESPACES: dict[str, str] = {
+    "inv": "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
+    "cn": "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2",
+    "dn": "urn:oasis:names:specification:ubl:schema:xsd:DebitNote-2",
     "cbc": "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
     "cac": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+    "ext": "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2",
+    "sac": "urn:sunat:names:specification:ubl:peru:schema:xsd:SunatAggregateComponents-1",
 }
 
 NON_BANCARIZED_MEDIOS = {"008", "009", "EFECTIVO", "10"}
+RUC_11_PATTERN = re.compile(r"^\d{11}$")
+EXCEL_WRAP_PATTERN = re.compile(r'^="(.*)"$')
+CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+ZERO_WIDTH_PATTERN = re.compile(r"[\ufeff\u200b-\u200f\u2060\xad\ufffd]")
+
+MOJIBAKE_MAP: tuple[tuple[str, str], ...] = (
+    ("Ã±", "ñ"),
+    ("Ã‘", "Ñ"),
+    ("Ã¡", "á"),
+    ("Ã©", "é"),
+    ("Ã­", "í"),
+    ("Ã³", "ó"),
+    ("Ãº", "ú"),
+    ("Ã", "Á"),
+    ("Ã‰", "É"),
+    ("Ã", "Í"),
+    ("Ã“", "Ó"),
+    ("Ãš", "Ú"),
+    ("Â°", "°"),
+    ("Âº", "º"),
+)
 
 SIRE_CANONICAL_COLUMNS: list[str] = [
     "company_ruc",
@@ -56,33 +89,100 @@ SIRE_CANONICAL_COLUMNS: list[str] = [
 ]
 
 
+def _clean_text(value: Any) -> str:
+    """Limpia caracteres invisibles, envoltorios Excel y mojibake frecuente."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = ZERO_WIDTH_PATTERN.sub("", text)
+    text = text.replace("\xa0", " ").replace("\u202f", " ")
+    text = CONTROL_CHARS_PATTERN.sub(" ", text)
+    for bad, good in MOJIBAKE_MAP:
+        if bad in text:
+            text = text.replace(bad, good)
+    text = text.strip()
+    m_excel = EXCEL_WRAP_PATTERN.match(text)
+    if m_excel:
+        text = m_excel.group(1).strip()
+    elif text.startswith("'") and len(text) > 1 and text[1:].replace("-", "").isdigit():
+        text = text[1:].strip()
+    return " ".join(text.split())
+
+
 def _normalize_header(text: str) -> str:
-    clean = unicodedata.normalize("NFKD", str(text or ""))
+    raw = _clean_text(text).replace("º", "o").replace("°", "")
+    clean = unicodedata.normalize("NFKD", raw)
     clean = "".join(ch for ch in clean if not unicodedata.combining(ch))
     clean = clean.lower().strip()
     clean = re.sub(r"[^a-z0-9]+", "_", clean).strip("_")
     return clean
 
 
-def _decode_bytes(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+def detect_and_decode_bytes(raw: bytes) -> tuple[str, str]:
+    """Detecta automáticamente la codificación de un archivo SIRE y decodifica a texto."""
+    if not raw:
+        return "", "utf-8"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16"), "utf-16"
+
+    for encoding in ("utf-8", "cp1252", "latin-1"):
         try:
-            return raw.decode(encoding)
+            return raw.decode(encoding), encoding
         except UnicodeDecodeError:
             continue
-    return raw.decode("latin-1", errors="replace")
+    return raw.decode("latin-1", errors="replace"), "latin-1"
+
+
+def _decode_bytes(raw: bytes) -> str:
+    text, _ = detect_and_decode_bytes(raw)
+    return text
+
+
+def normalize_ruc(value: Any) -> str:
+    """Normaliza un RUC limpiando espacios o sufijos numéricos de exportación Excel."""
+    text = _clean_text(value)
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
+    return text
+
+
+def is_valid_ruc(ruc: Any, *, verify_checksum: bool = False) -> bool:
+    """Valida que un RUC tenga exactamente 11 dígitos numéricos (y dígito módulo 11 opcional)."""
+    clean = normalize_ruc(ruc)
+    if not RUC_11_PATTERN.fullmatch(clean):
+        return False
+    if not verify_checksum:
+        return True
+    weights = (5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+    total = sum(int(d) * w for d, w in zip(clean[:10], weights))
+    rem = 11 - (total % 11)
+    check = 0 if rem == 10 else (1 if rem == 11 else rem)
+    return int(clean[10]) == check
+
+
+def validate_ruc(ruc: Any, *, field_name: str = "RUC") -> str:
+    """Normaliza y exige RUC peruano de 11 dígitos."""
+    clean = normalize_ruc(ruc)
+    if not is_valid_ruc(clean):
+        raise ValueError(
+            f"{field_name} inválido ({ruc!r}): se esperaba un RUC numérico de 11 dígitos."
+        )
+    return clean
 
 
 def _parse_date_iso(value: Any, *, allow_none: bool = False) -> str | None:
-    text = str(value or "").strip()
-    if not text or text.lower() in {"nan", "none", "null", "-"}:
+    text = _clean_text(value)
+    if not text or text.lower() in {"nan", "none", "null", "-", "00/00/0000", "01/01/0001"}:
         if allow_none:
             return None
         raise ValueError(f"Fecha de emisión vacía o inválida: {value!r}")
 
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d"):
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%y"):
         try:
-            return datetime.strptime(text[:10], fmt).strftime("%Y-%m-%d")
+            token = text.split()[0]
+            return datetime.strptime(token, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
 
@@ -95,42 +195,77 @@ def _parse_date_iso(value: Any, *, allow_none: bool = False) -> str | None:
 
 
 def _parse_float(value: Any, default: float = 0.0) -> float:
+    """Parsea montos SIRE soportando signos negativos (-x, x-, (x)) y separadores."""
     if value is None:
         return default
-    text = str(value).strip()
-    if not text or text.lower() in {"nan", "none", "null", "-"}:
+    text = _clean_text(value)
+    if not text or text.lower() in {"nan", "none", "null", "-", "--"}:
         return default
-    text = text.replace(",", "").replace("S/", "").replace("$", "").strip()
+
+    negative = False
+    if text.startswith("(") and text.endswith(")"):
+        negative = True
+        text = text[1:-1].strip()
+    elif text.endswith("-"):
+        negative = True
+        text = text[:-1].strip()
+    elif text.startswith("-"):
+        negative = True
+        text = text[1:].strip()
+    elif text.startswith("+"):
+        text = text[1:].strip()
+
+    text = (
+        text.replace("S/", "")
+        .replace("PEN", "")
+        .replace("USD", "")
+        .replace("US$", "")
+        .replace("$", "")
+        .replace(" ", "")
+    )
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        parts = text.split(",")
+        if len(parts[-1]) in (2, 3) and len(parts) == 2:
+            text = text.replace(",", ".")
+        else:
+            text = text.replace(",", "")
+
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         return default
+    return -abs(val) if negative else val
 
 
 def _normalize_tipo_cp(value: Any) -> str:
-    text = str(value or "").strip()
+    text = _clean_text(value)
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
     if not text:
         return "01"
-    if text.isdigit() and len(text) == 1:
-        return text.zfill(2)
-    return text.zfill(2) if text.isdigit() else text.upper()
+    return text.zfill(2) if text.isdigit() and len(text) <= 2 else text.upper()
 
 
 def _normalize_numero_match(value: Any) -> str:
-    text = str(value or "").strip().upper()
+    text = _clean_text(value).upper()
     stripped = text.lstrip("0")
     return stripped if stripped else ("0" if text else "")
 
 
 def _infer_bancarizado(medio_pago: str | None, *, explicit_val: Any = None) -> int:
-    if explicit_val is not None and str(explicit_val).strip() != "":
+    if explicit_val is not None and _clean_text(explicit_val) != "":
         try:
-            return 1 if int(float(str(explicit_val).strip())) == 1 else 0
+            return 1 if int(float(_clean_text(explicit_val))) == 1 else 0
         except ValueError:
             pass
     if medio_pago is None:
         return 1
-    code = str(medio_pago).strip().upper()
+    code = _clean_text(medio_pago).upper()
     return 0 if code in NON_BANCARIZED_MEDIOS else 1
 
 
@@ -159,49 +294,162 @@ def _extract_sire_texts_from_input(
             if member.is_dir() or "__MACOSX" in member.filename:
                 continue
             if member.filename.lower().endswith((".txt", ".csv")):
-                texts.append(_decode_bytes(zf.read(member)))
+                raw_member = zf.read(member)
+                if raw_member.strip():
+                    texts.append(_decode_bytes(raw_member))
     if not texts:
         raise ValueError(
-            f"El archivo ZIP {eff_name or '<bytes>'} no contiene archivos .txt/.csv del SIRE."
+            f"El archivo ZIP {eff_name or '<bytes>'} no contiene archivos .txt/.csv del SIRE con datos."
         )
     return texts
 
 
 def _map_headered_columns(headers: list[str]) -> dict[str, list[int]]:
-    """Mapea encabezados estándar SUNAT SIRE RCE a índices de columna."""
+    """Mapea encabezados estándar SUNAT SIRE RCE (38+ cols) y variantes simplificadas."""
     norm_headers = [_normalize_header(h) for h in headers]
     mapping: dict[str, list[int]] = {}
 
     alias_rules: list[tuple[str, tuple[str, ...]]] = [
-        ("company_ruc", ("company_ruc", "ruc_empresa", "ruc_contribuyente", "ruc_generador", "ruc")),
-        ("periodo", ("periodo", "periodo_tributario", "period")),
-        ("fecha_emision", ("fecha_de_emision", "fecha_emision", "fec_emision")),
-        ("fecha_vencimiento", ("fecha_vcto_pago", "fecha_vencimiento", "fecha_vcto")),
-        ("tipo_cp", ("tipo_cp_doc", "tipo_cp", "tipo_comprobante", "tipo_doc")),
-        ("serie", ("serie_del_cdp", "serie_cp", "serie_cdp", "serie")),
-        ("numero", ("nro_cp_o_doc_nro_inicial_rango", "nro_cp", "numero_cp", "nro_comprobante", "numero")),
-        ("ruc_proveedor", ("nro_doc_identidad", "ruc_proveedor", "nro_doc_identidad_proveedor", "ruc_prov")),
-        ("razon_social_proveedor", ("razon_social_proveedor", "razon_social_prov", "nombre_proveedor", "apellidos_nombres_razon_social", "apellidos_y_nombres_o_razon_social")),
-        ("bi_gravado_dg", ("bi_gravado_dg", "base_imponible")),
-        ("bi_gravado_dgng", ("bi_gravado_dgng",)),
-        ("bi_gravado_dng", ("bi_gravado_dng",)),
-        ("valor_adq_ng", ("valor_adq_ng", "valor_no_gravado")),
-        ("igv_dg", ("igv_ipm_dg", "igv")),
+        (
+            "company_ruc",
+            (
+                "company_ruc",
+                "ruc_empresa",
+                "ruc_contribuyente",
+                "ruc_generador",
+                "ruc_cliente",
+                "nro_ruc",
+                "ruc",
+            ),
+        ),
+        ("periodo", ("periodo", "periodo_tributario", "period", "mes_periodo")),
+        (
+            "fecha_emision",
+            (
+                "fecha_de_emision",
+                "fecha_emision",
+                "fec_emision",
+                "fec_de_emision",
+                "f_emision",
+            ),
+        ),
+        (
+            "fecha_vencimiento",
+            (
+                "fecha_vcto_pago",
+                "fecha_vencimiento",
+                "fecha_de_vencimiento",
+                "fecha_vcto",
+                "fec_vcto",
+                "f_vencimiento",
+            ),
+        ),
+        (
+            "tipo_cp",
+            (
+                "tipo_cp_doc",
+                "tipo_cp",
+                "tipo_comprobante",
+                "cod_tipo_cdp",
+                "tipo_cdp",
+                "tipo_doc",
+            ),
+        ),
+        (
+            "serie",
+            (
+                "serie_del_cdp",
+                "nro_serie_cdp",
+                "serie_cp",
+                "serie_cdp",
+                "serie_comprobante",
+                "serie",
+            ),
+        ),
+        (
+            "numero",
+            (
+                "nro_cp_o_doc_nro_inicial_rango",
+                "nro_cp_o_doc",
+                "nro_cdp",
+                "numero_cdp",
+                "nro_cp",
+                "numero_cp",
+                "nro_comprobante",
+                "numero_comprobante",
+                "numero",
+            ),
+        ),
+        (
+            "ruc_proveedor",
+            (
+                "nro_doc_identidad",
+                "nro_documento_identidad",
+                "numero_doc_identidad",
+                "ruc_proveedor",
+                "nro_doc_identidad_proveedor",
+                "nro_doc_proveedor",
+                "ruc_prov",
+            ),
+        ),
+        (
+            "razon_social_proveedor",
+            (
+                "razon_social_proveedor",
+                "razon_social_prov",
+                "nombre_proveedor",
+                "apellidos_nombres_razon_social",
+                "apellidos_y_nombres_razon_social",
+                "apellidos_y_nombres_o_razon_social",
+                "razon_social",
+            ),
+        ),
+        (
+            "bi_gravado_dg",
+            (
+                "bi_gravado_dg",
+                "bi_gravada_dg",
+                "base_imponible_gravada",
+                "base_imponible",
+                "bi_gravada",
+            ),
+        ),
+        ("bi_gravado_dgng", ("bi_gravado_dgng", "bi_gravada_dgng")),
+        ("bi_gravado_dng", ("bi_gravado_dng", "bi_gravada_dng")),
+        (
+            "valor_adq_ng",
+            (
+                "valor_adq_ng",
+                "valor_no_gravado",
+                "adquisiciones_no_gravadas",
+                "inafecto",
+                "exonerado",
+            ),
+        ),
+        ("igv_dg", ("igv_ipm_dg", "igv", "monto_igv", "impuesto_igv")),
         ("igv_dgng", ("igv_ipm_dgng",)),
         ("igv_dng", ("igv_ipm_dng",)),
         ("isc", ("isc",)),
         ("icbper", ("icbper",)),
-        ("otros_tributos", ("otros_trib_cargos", "otros_tributos", "otros_cargos")),
-        ("total_cp", ("total_cp", "importe_total")),
-        ("moneda", ("moneda", "codigo_moneda")),
-        ("tipo_cambio", ("tipo_de_cambio", "tipo_cambio")),
-        ("glosa_items", ("glosa_items", "glosa", "descripcion", "detalle")),
+        (
+            "otros_tributos",
+            ("otros_trib_cargos", "otros_tributos_y_cargos", "otros_tributos", "otros_cargos"),
+        ),
+        ("total_cp", ("total_cp", "importe_total", "monto_total", "total")),
+        ("moneda", ("moneda", "cod_moneda", "codigo_moneda")),
+        ("tipo_cambio", ("tipo_de_cambio", "tipo_cambio", "tc")),
+        ("tipo_cp_mod", ("tipo_cp_modificado",)),
+        ("serie_cp_mod", ("serie_cp_modificado",)),
+        ("nro_cp_mod", ("nro_cp_modificado",)),
+        ("glosa_items", ("glosa_items", "glosa", "descripcion", "detalle", "concepto")),
         ("medio_pago", ("medio_pago", "cod_medio_pago")),
         ("bancarizado", ("bancarizado",)),
         ("cuenta_gasto_final", ("cuenta_gasto_final", "cuenta_contable")),
     ]
 
     for idx, col in enumerate(norm_headers):
+        if not col:
+            continue
         for canonical, aliases in alias_rules:
             if col in aliases:
                 mapping.setdefault(canonical, []).append(idx)
@@ -211,33 +459,90 @@ def _map_headered_columns(headers: list[str]) -> dict[str, list[int]]:
 
 
 def _is_headerless_sire_row(fields: list[str]) -> bool:
+    """Detecta fila de datos Anexo 11 RCE SIRE sin cabecera (38+ o 25+ columnas)."""
     if len(fields) < 14:
         return False
-    first = fields[0].strip()
-    third = fields[2].strip()
-    return first.isdigit() and len(first) == 11 and third.isdigit() and len(third) == 6
+    first = normalize_ruc(fields[0])
+    third = _clean_text(fields[2])
+    return is_valid_ruc(first) and third.isdigit() and len(third) == 6
+
+
+def _is_blank_or_footer_row(fields: list[str], header_signature: list[str] | None) -> bool:
+    cleaned = [_clean_text(c) for c in fields]
+    non_empty = [c for c in cleaned if c != ""]
+    if not non_empty:
+        return True
+    if header_signature is not None and [_normalize_header(c) for c in cleaned[:6]] == header_signature[:6]:
+        return True
+    first_up = non_empty[0].upper()
+    if len(non_empty) <= 4 and first_up.startswith(("TOTAL", "RESUMEN", "FIN DE")):
+        return True
+    if first_up in {"TOTAL", "TOTALES", "TOTAL GENERAL"} and not is_valid_ruc(first_up):
+        return True
+    return False
+
+
+def _normalize_note_amounts(
+    tipo_cp: str,
+    base_imponible: float,
+    igv: float,
+    otros_tributos: float,
+    total_cp: float,
+) -> tuple[float, float, float, float]:
+    """Conserva y asegura signos contables coherentes para NC ('07') y ND ('08').
+
+    - Nota de Crédito (``07``): conserva/normaliza montos en negativo (disminuye gasto/IGV/CxP).
+    - Nota de Débito (``08``): conserva signo (positivo por aumento de valor, o negativo si viniera explícito).
+    """
+    if tipo_cp == "07":
+        base_imponible = -abs(base_imponible) if base_imponible != 0 else 0.0
+        igv = -abs(igv) if igv != 0 else 0.0
+        otros_tributos = -abs(otros_tributos) if otros_tributos != 0 else 0.0
+        total_cp = -abs(total_cp) if total_cp != 0 else 0.0
+    elif tipo_cp == "08":
+        # En Notas de Débito los importes son positivos salvo ajuste explícito
+        if total_cp == 0.0:
+            total_cp = round(base_imponible + igv + otros_tributos, 2)
+    return (
+        round(base_imponible, 2),
+        round(igv, 2),
+        round(otros_tributos, 2),
+        round(total_cp, 2),
+    )
+
+
+def _detect_sire_delimiter(non_empty_lines: list[str]) -> str:
+    sample = non_empty_lines[0]
+    counts = {d: sample.count(d) for d in ("|", ";", "\t", ",")}
+    best_delim, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    return best_delim if best_cnt > 0 else "|"
 
 
 def _parse_sire_text_block(
     text: str,
     *,
     default_company_ruc: str | None = None,
+    strict_ruc: bool = True,
 ) -> list[dict[str, Any]]:
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
+    raw_lines = [
+        ln for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if _clean_text(ln).strip("|;,\t ") != ""
+    ]
+    if not raw_lines:
         return []
 
-    delimiter = "|" if "|" in lines[0] else (";" if ";" in lines[0] else ",")
-    reader = csv.reader(lines, delimiter=delimiter)
-    rows = [row for row in reader if any(cell.strip() for cell in row)]
+    delimiter = _detect_sire_delimiter(raw_lines)
+    reader = csv.reader(raw_lines, delimiter=delimiter)
+    rows = [row for row in reader if any(_clean_text(cell) for cell in row)]
     if not rows:
         return []
 
-    first_row = [c.strip() for c in rows[0]]
+    first_row = [_clean_text(c) for c in rows[0]]
     headerless = _is_headerless_sire_row(first_row)
 
     if headerless:
-        # Formato posicional estándar Anexo 11 Propuesta RCE SUNAT
+        # Formato posicional estándar Anexo 11 Propuesta RCE SUNAT (38–41 columnas)
+        has_dam_col = len(first_row) >= 40
         col_map: dict[str, list[int]] = {
             "company_ruc": [0],
             "periodo": [2],
@@ -261,26 +566,53 @@ def _parse_sire_text_block(
             "total_cp": [24],
             "moneda": [25],
             "tipo_cambio": [26],
+            "tipo_cp_mod": [28],
+            "serie_cp_mod": [29],
+            "nro_cp_mod": [31 if has_dam_col else 30],
         }
         data_rows = rows
+        header_sig: list[str] | None = None
     else:
         col_map = _map_headered_columns(first_row)
         data_rows = rows[1:]
+        header_sig = [_normalize_header(c) for c in first_row]
 
-    def get_val(row: list[str], key: str, *, pick_last: bool = False) -> str:
+    ruc_prov_idx = col_map.get("ruc_proveedor", [-1])[0]
+
+    def get_val(row: list[str], key: str, *, after_col: int | None = None) -> str:
         idxs = col_map.get(key)
         if not idxs:
             return ""
-        idx = idxs[-1] if pick_last else idxs[0]
-        return row[idx].strip() if idx < len(row) else ""
+        idx = idxs[0]
+        if after_col is not None and after_col >= 0:
+            after_candidates = [i for i in idxs if i > after_col]
+            idx = after_candidates[0] if after_candidates else idxs[-1]
+        return _clean_text(row[idx]) if idx < len(row) else ""
 
     parsed_records: list[dict[str, Any]] = []
     for row in data_rows:
-        company_ruc = get_val(row, "company_ruc") or (default_company_ruc or "")
-        if not company_ruc:
+        if _is_blank_or_footer_row(row, header_sig):
+            continue
+
+        raw_company_ruc = get_val(row, "company_ruc") or (default_company_ruc or "")
+        if not raw_company_ruc:
             raise ValueError(
                 "No se encontró RUC de la empresa en el archivo SIRE y no se especificó default_company_ruc."
             )
+        if strict_ruc:
+            company_ruc = validate_ruc(raw_company_ruc, field_name="RUC empresa")
+        else:
+            company_ruc = normalize_ruc(raw_company_ruc)
+            if not is_valid_ruc(company_ruc):
+                continue
+
+        raw_ruc_prov = get_val(row, "ruc_proveedor")
+        if strict_ruc:
+            ruc_proveedor = validate_ruc(raw_ruc_prov, field_name="RUC proveedor")
+        else:
+            ruc_proveedor = normalize_ruc(raw_ruc_prov)
+            if not is_valid_ruc(ruc_proveedor):
+                continue
 
         fecha_emision = _parse_date_iso(get_val(row, "fecha_emision"))
         assert fecha_emision is not None
@@ -291,10 +623,8 @@ def _parse_sire_text_block(
         tipo_cp = _normalize_tipo_cp(get_val(row, "tipo_cp"))
         serie = get_val(row, "serie").upper()
         numero = get_val(row, "numero")
-        ruc_proveedor = get_val(row, "ruc_proveedor")
-        # En SIRE real la razón social del proveedor aparece después de RUC proveedor (última coincidencia)
         razon_social_proveedor = get_val(
-            row, "razon_social_proveedor", pick_last=True
+            row, "razon_social_proveedor", after_col=ruc_prov_idx
         )
 
         base_imponible = round(
@@ -323,7 +653,22 @@ def _parse_sire_text_block(
             else round(base_imponible + igv + otros_tributos, 2)
         )
 
+        # Si solo total_cp vino negativo en NC '07' o es '07', armonizamos signos
+        if total_cp < 0 and base_imponible > 0:
+            base_imponible = -abs(base_imponible)
+            igv = -abs(igv)
+            otros_tributos = -abs(otros_tributos)
+
+        base_imponible, igv, otros_tributos, total_cp = _normalize_note_amounts(
+            tipo_cp, base_imponible, igv, otros_tributos, total_cp
+        )
+
         moneda = (get_val(row, "moneda") or "PEN").upper()
+        if moneda in {"SOLES", "S/"}:
+            moneda = "PEN"
+        elif moneda in {"DOLARES", "DÓLARES", "US$"}:
+            moneda = "USD"
+
         tc_val = _parse_float(get_val(row, "tipo_cambio"), default=1.0)
         if tc_val <= 0.0:
             tc_val = 1.0
@@ -337,7 +682,15 @@ def _parse_sire_text_block(
 
         glosa = get_val(row, "glosa_items")
         if not glosa:
-            glosa = f"Compra {tipo_cp} {serie}-{numero} - {razon_social_proveedor}".strip()
+            doc_label = (
+                "Nota Crédito"
+                if tipo_cp == "07"
+                else ("Nota Débito" if tipo_cp == "08" else "Compra")
+            )
+            serie_mod = get_val(row, "serie_cp_mod")
+            nro_mod = get_val(row, "nro_cp_mod")
+            ref_mod = f" (Ref. {serie_mod}-{nro_mod})" if (serie_mod and nro_mod) else ""
+            glosa = f"{doc_label} {tipo_cp} {serie}-{numero}{ref_mod} - {razon_social_proveedor}".strip()
 
         cuenta_final = get_val(row, "cuenta_gasto_final") or None
 
@@ -376,13 +729,18 @@ def parse_sire_rce(
     *,
     filename: str | None = None,
     default_company_ruc: str | None = None,
+    strict_ruc: bool = True,
 ) -> pd.DataFrame:
     """Lee una propuesta RCE del SIRE (.txt o .zip separado por '|') a DataFrame."""
     texts = _extract_sire_texts_from_input(source, filename=filename)
     records: list[dict[str, Any]] = []
     for txt in texts:
         records.extend(
-            _parse_sire_text_block(txt, default_company_ruc=default_company_ruc)
+            _parse_sire_text_block(
+                txt,
+                default_company_ruc=default_company_ruc,
+                strict_ruc=strict_ruc,
+            )
         )
     if not records:
         return pd.DataFrame(columns=SIRE_CANONICAL_COLUMNS)
@@ -390,68 +748,127 @@ def parse_sire_rce(
 
 
 def parse_ubl_xml(xml_source: Path | str | bytes) -> dict[str, Any]:
-    """Extrae metadatos y descripciones UBL 2.1 SUNAT usando ``lxml``."""
+    """Extrae metadatos, líneas ``<cbc:Description>`` y notas ``<cbc:Note>`` UBL 2.1 SUNAT."""
     if isinstance(xml_source, (Path, str)):
         raw_bytes = Path(xml_source).read_bytes()
     else:
         raw_bytes = bytes(xml_source)
 
+    raw_bytes = raw_bytes.lstrip()
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raw_bytes = raw_bytes[3:].lstrip()
+
     parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=False)
     root = etree.fromstring(raw_bytes, parser=parser)
     local_root = etree.QName(root).localname
 
-    def xpath_first(xpath_expr: str) -> str:
-        nodes = root.xpath(xpath_expr, namespaces=UBL_NAMESPACES)
-        for node in nodes:
+    def xpath_nodes(expr_ns: str, expr_local: str | None = None) -> list[Any]:
+        nodes = root.xpath(expr_ns, namespaces=UBL_NAMESPACES)
+        if not nodes and expr_local:
+            nodes = root.xpath(expr_local)
+        return list(nodes)
+
+    def xpath_first(expr_ns: str, expr_local: str | None = None) -> str:
+        for node in xpath_nodes(expr_ns, expr_local):
             if isinstance(node, str):
-                val = node.strip()
+                val = _clean_text(node)
             else:
-                val = (node.text or "").strip()
+                val = _clean_text("".join(node.itertext()))
             if val:
                 return val
         return ""
 
-    doc_id = xpath_first("./cbc:ID")
+    doc_id = xpath_first("./cbc:ID", "./*[local-name()='ID']")
     if "-" in doc_id:
         serie_raw, numero_raw = doc_id.split("-", 1)
     else:
         serie_raw, numero_raw = "", doc_id
 
+    # En UBL 2.1 Perú: CreditNote siempre es tipo_cp='07' y DebitNote siempre es '08'
+    # (CreditNoteTypeCode/DebitNoteTypeCode contienen Catálogo 09/10 de motivo, NO Catálogo 01).
     if local_root == "CreditNote":
-        default_tipo = "07"
-        tipo_code = xpath_first("./cbc:CreditNoteTypeCode")
-        line_xpath = ".//cac:CreditNoteLine//cbc:Description"
+        tipo_cp = "07"
+        line_ns_xpath = ".//cac:CreditNoteLine//cbc:Description"
+        line_local_xpath = ".//*[local-name()='CreditNoteLine']//*[local-name()='Description']"
     elif local_root == "DebitNote":
-        default_tipo = "08"
-        tipo_code = xpath_first("./cbc:DebitNoteTypeCode")
-        line_xpath = ".//cac:DebitNoteLine//cbc:Description"
+        tipo_cp = "08"
+        line_ns_xpath = ".//cac:DebitNoteLine//cbc:Description"
+        line_local_xpath = ".//*[local-name()='DebitNoteLine']//*[local-name()='Description']"
     else:
-        default_tipo = "01"
-        tipo_code = xpath_first("./cbc:InvoiceTypeCode")
-        line_xpath = ".//cac:InvoiceLine//cbc:Description"
+        tipo_code = xpath_first(
+            "./cbc:InvoiceTypeCode",
+            "./*[local-name()='InvoiceTypeCode']",
+        )
+        tipo_cp = _normalize_tipo_cp(tipo_code or "01")
+        line_ns_xpath = ".//cac:InvoiceLine//cbc:Description"
+        line_local_xpath = ".//*[local-name()='InvoiceLine']//*[local-name()='Description']"
 
-    tipo_cp = _normalize_tipo_cp(tipo_code or default_tipo)
-    ruc_proveedor = xpath_first(
-        "./cac:AccountingSupplierParty//cac:PartyIdentification/cbc:ID"
+    ruc_proveedor = normalize_ruc(
+        xpath_first(
+            "./cac:AccountingSupplierParty//cac:PartyIdentification/cbc:ID",
+            "./*[local-name()='AccountingSupplierParty']//*[local-name()='PartyIdentification']/*[local-name()='ID']",
+        )
     )
     razon_social_proveedor = xpath_first(
-        "./cac:AccountingSupplierParty//cac:PartyLegalEntity/cbc:RegistrationName"
-    ) or xpath_first("./cac:AccountingSupplierParty//cac:PartyName/cbc:Name")
-    company_ruc = xpath_first(
-        "./cac:AccountingCustomerParty//cac:PartyIdentification/cbc:ID"
+        "./cac:AccountingSupplierParty//cac:PartyLegalEntity/cbc:RegistrationName",
+        "./*[local-name()='AccountingSupplierParty']//*[local-name()='PartyLegalEntity']/*[local-name()='RegistrationName']",
+    ) or xpath_first(
+        "./cac:AccountingSupplierParty//cac:PartyName/cbc:Name",
+        "./*[local-name()='AccountingSupplierParty']//*[local-name()='PartyName']/*[local-name()='Name']",
     )
-    fecha_emision = xpath_first("./cbc:IssueDate")
-    moneda = xpath_first("./cbc:DocumentCurrencyCode") or "PEN"
-    medio_pago = xpath_first("./cac:PaymentMeans/cbc:PaymentMeansCode")
+    company_ruc = normalize_ruc(
+        xpath_first(
+            "./cac:AccountingCustomerParty//cac:PartyIdentification/cbc:ID",
+            "./*[local-name()='AccountingCustomerParty']//*[local-name()='PartyIdentification']/*[local-name()='ID']",
+        )
+    )
+    fecha_emision = xpath_first(
+        "./cbc:IssueDate",
+        "./*[local-name()='IssueDate']",
+    )
+    moneda = (
+        xpath_first(
+            "./cbc:DocumentCurrencyCode",
+            "./*[local-name()='DocumentCurrencyCode']",
+        )
+        or "PEN"
+    )
+    medio_pago = xpath_first(
+        "./cac:PaymentMeans/cbc:PaymentMeansCode",
+        "./*[local-name()='PaymentMeans']/*[local-name()='PaymentMeansCode']",
+    )
 
-    desc_nodes = root.xpath(line_xpath, namespaces=UBL_NAMESPACES)
-    descriptions: list[str] = []
-    for node in desc_nodes:
-        txt = " ".join("".join(node.itertext()).split())
-        if txt:
-            descriptions.append(txt)
+    # 1. Descripciones detalladas de cada línea (<cac:InvoiceLine>, <cac:CreditNoteLine>, <cac:DebitNoteLine>)
+    line_descriptions: list[str] = []
+    for node in xpath_nodes(line_ns_xpath, line_local_xpath):
+        txt = _clean_text("".join(node.itertext()))
+        if txt and txt not in line_descriptions:
+            line_descriptions.append(txt)
 
-    glosa_items = " | ".join(descriptions)
+    # 2. Notas de cabecera (<cbc:Note>) y motivo de nota (<cac:DiscrepancyResponse>/<cbc:Description>)
+    header_notes: list[str] = []
+    for note_node in xpath_nodes("./cbc:Note", "./*[local-name()='Note']"):
+        locale_id = _clean_text(note_node.get("languageLocaleID", ""))
+        txt = _clean_text("".join(note_node.itertext()))
+        if not txt:
+            continue
+        # Ignorar únicamente la leyenda automática Catálogo 52 "1000" (monto en letras "SON: ...")
+        if locale_id == "1000" and txt.upper().startswith("SON"):
+            continue
+        if txt not in header_notes and txt not in line_descriptions:
+            header_notes.append(txt)
+
+    if local_root in ("CreditNote", "DebitNote"):
+        for disc_node in xpath_nodes(
+            "./cac:DiscrepancyResponse/cbc:Description",
+            "./*[local-name()='DiscrepancyResponse']/*[local-name()='Description']",
+        ):
+            txt = _clean_text("".join(disc_node.itertext()))
+            if txt and txt not in header_notes and txt not in line_descriptions:
+                header_notes.append(txt)
+
+    combined_parts = [*line_descriptions, *header_notes]
+    glosa_items = " | ".join(combined_parts)
 
     return {
         "company_ruc": company_ruc,
@@ -463,8 +880,10 @@ def parse_ubl_xml(xml_source: Path | str | bytes) -> dict[str, Any]:
         "fecha_emision": fecha_emision,
         "moneda": moneda.upper(),
         "medio_pago": medio_pago or None,
+        "line_descriptions": line_descriptions,
+        "header_notes": header_notes,
         "glosa_items": glosa_items,
-        "items_count": len(descriptions),
+        "items_count": len(line_descriptions),
     }
 
 
@@ -484,7 +903,7 @@ def enrich_sire_with_xmls(
     for src in xml_sources:
         xml_data = parse_ubl_xml(src)
         parsed_count += 1
-        ruc_p = str(xml_data["ruc_proveedor"]).strip()
+        ruc_p = normalize_ruc(xml_data["ruc_proveedor"])
         t_cp = _normalize_tipo_cp(xml_data["tipo_cp"])
         ser = str(xml_data["serie"]).strip().upper()
         num = str(xml_data["numero"]).strip()
@@ -493,7 +912,7 @@ def enrich_sire_with_xmls(
 
     matched_count = 0
     for idx, row in work.iterrows():
-        ruc_p = str(row["ruc_proveedor"]).strip()
+        ruc_p = normalize_ruc(row["ruc_proveedor"])
         t_cp = _normalize_tipo_cp(row["tipo_cp"])
         ser = str(row["serie"]).strip().upper()
         num = str(row["numero"]).strip()
