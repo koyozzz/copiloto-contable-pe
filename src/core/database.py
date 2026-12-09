@@ -47,7 +47,11 @@ CREATE TABLE IF NOT EXISTS sire_purchases (
     medio_pago TEXT,
     bancarizado INTEGER NOT NULL DEFAULT 1,
     cuenta_gasto_sugerida TEXT,
+    cuenta_gasto_pred TEXT,
+    cuenta_destino_pred TEXT,
     confianza_modelo REAL,
+    confianza REAL,
+    estado_revision TEXT,
     cuenta_gasto_final TEXT,
     estado_conciliacion TEXT NOT NULL DEFAULT 'PENDIENTE',
     is_anomaly INTEGER NOT NULL DEFAULT 0,
@@ -158,6 +162,26 @@ def connection_scope(
         conn.close()
 
 
+def ensure_sire_prediction_columns(conn: sqlite3.Connection) -> None:
+    """Agrega columnas de predicción en ``sire_purchases`` si faltan en una BD previa."""
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(sire_purchases)")
+    }
+    migrations = (
+        ("cuenta_gasto_sugerida", "TEXT"),
+        ("cuenta_gasto_pred", "TEXT"),
+        ("cuenta_destino_pred", "TEXT"),
+        ("confianza_modelo", "REAL"),
+        ("confianza", "REAL"),
+        ("estado_revision", "TEXT"),
+    )
+    for col_name, col_type in migrations:
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE sire_purchases ADD COLUMN {col_name} {col_type}"
+            )
+
+
 def init_db(db_path: Path | str | None = None, *, reset: bool = False) -> Path:
     """Crea las tablas e índices del esquema en SQLite.
 
@@ -170,6 +194,7 @@ def init_db(db_path: Path | str | None = None, *, reset: bool = False) -> Path:
         if reset:
             conn.executescript(DROP_TABLES_SQL)
         conn.executescript(SCHEMA_SQL)
+        ensure_sire_prediction_columns(conn)
     return resolved
 
 

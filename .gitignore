@@ -5,3 +5,6 @@ __pycache__/
 data/copiloto.db
 data/raw/
 .env
+
+data/models/
+data/exports/
